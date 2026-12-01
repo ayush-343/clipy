@@ -4696,7 +4696,7 @@ async fn start_capture<R: Runtime>(
     let encoder_cfg = EncoderConfig {
         width,
         height,
-        fps: fps,
+        fps,
         video_bitrate_bps: crate::capture_health::video_bitrate_for(video.max_height, fps),
     };
     let mut encoder = match Mp4Encoder::open(file_path, encoder_cfg) {
