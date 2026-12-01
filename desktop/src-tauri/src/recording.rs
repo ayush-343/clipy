@@ -4505,7 +4505,7 @@ async fn start_capture<R: Runtime>(
     state: &Arc<Mutex<RecordingStateDto>>,
     mode: crate::types::RecordingMode,
 ) -> Result<()> {
-    const FPS: u32 = 30;
+    let fps = video.effective_frame_rate();
     let webcam_for_activation = webcam.clone();
 
     if mode != crate::types::RecordingMode::Studio {
@@ -4557,7 +4557,7 @@ async fn start_capture<R: Runtime>(
     let window_only = crate::types::is_window_only_capture(source, video);
     let capture_fut = ScreenCapturer::start(
         app,
-        FPS,
+        fps,
         audio.include_system_audio,
         source,
         video.max_height,
@@ -4696,8 +4696,8 @@ async fn start_capture<R: Runtime>(
     let encoder_cfg = EncoderConfig {
         width,
         height,
-        fps: FPS,
-        video_bitrate_bps: crate::capture_health::video_bitrate_for_height(video.max_height),
+        fps: fps,
+        video_bitrate_bps: crate::capture_health::video_bitrate_for(video.max_height, fps),
     };
     let mut encoder = match Mp4Encoder::open(file_path, encoder_cfg) {
         Ok(e) => e,
@@ -4804,7 +4804,7 @@ async fn start_capture<R: Runtime>(
                     last_video_pts = 0;
                     pump_counters.note_source_frame();
                     last_video_frame = Some(frame);
-                    next_synthetic_video_pts = Some(video_frame_interval_us(FPS));
+                    next_synthetic_video_pts = Some(video_frame_interval_us(fps));
                     video_frames += 1;
                 }
                 Err(e) => {
@@ -4845,7 +4845,7 @@ async fn start_capture<R: Runtime>(
                                 pump_counters.note_source_frame();
                                 last_video_frame = Some(frame);
                                 next_synthetic_video_pts =
-                                    Some(pts + video_frame_interval_us(FPS));
+                                    Some(pts + video_frame_interval_us(fps));
                             }
                             Err(e) => {
                                 pump_counters.note_rejected_source_frame();
@@ -4867,7 +4867,7 @@ async fn start_capture<R: Runtime>(
                             frame,
                             next_pts,
                             target_pts,
-                            video_frame_interval_us(FPS),
+                            video_frame_interval_us(fps),
                             RepeatUntil::Stop,
                         ) {
                             Ok(emitted) => video_frames += emitted,
@@ -4994,7 +4994,7 @@ async fn start_capture<R: Runtime>(
                                         frame,
                                         next_pts,
                                         pts,
-                                        video_frame_interval_us(FPS),
+                                        video_frame_interval_us(fps),
                                         RepeatUntil::RealFrame,
                                     )?;
                                 }
@@ -5006,7 +5006,7 @@ async fn start_capture<R: Runtime>(
                                     pump_counters.note_source_frame();
                                     last_video_frame = Some(frame);
                                     next_synthetic_video_pts =
-                                        Some(pts + video_frame_interval_us(FPS));
+                                        Some(pts + video_frame_interval_us(fps));
                                 }
                                 Err(e) => {
                                     pump_counters.note_rejected_source_frame();
@@ -5029,7 +5029,7 @@ async fn start_capture<R: Runtime>(
                                     frame,
                                     next_pts,
                                     target_pts,
-                                    video_frame_interval_us(FPS),
+                                    video_frame_interval_us(fps),
                                     RepeatUntil::Stop,
                                 ) {
                                     Ok(emitted) => video_frames += emitted,
@@ -7043,7 +7043,7 @@ async fn start_capture<R: Runtime>(
         width,
         height,
         fps: FPS,
-        video_bitrate_bps: crate::capture_health::video_bitrate_for_height(video.max_height),
+        video_bitrate_bps: crate::capture_health::video_bitrate_for(video.max_height, FPS),
     };
     let mut encoder = Mp4Encoder::open(file_path, encoder_cfg).map_err(|e| {
         CaptureFailure::tag("encoder_open_failed", e.context("open ffmpeg MP4 encoder"))
