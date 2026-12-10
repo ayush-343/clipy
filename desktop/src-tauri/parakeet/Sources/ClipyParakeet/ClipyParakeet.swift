@@ -32,6 +32,13 @@
 //                    (`fluidaudio_paths.rs`), which removes only Clipy's
 //                    own model folders, never the rest of FluidAudio's
 //                    shared folder.
+//   set_idle_unload  how many seconds after the last use the loaded models
+//                    are dropped; 0 or less keeps them until the app quits
+//                    (Rust sets this for someone who dictates, so a
+//                    dictation after a break does not reload them). The
+//                    models are still dropped when macOS reports critical
+//                    memory pressure and nothing is transcribing. Optional,
+//                    like `unload`: without it the default stays.
 //   free             frees any string returned above
 //
 // Vocabulary boosting (the transcription dictionary): FluidAudio's
@@ -155,9 +162,14 @@ private func applyReplacements(
     return out
 }
 
-/// Unloaded this long after the last transcription, so a menu-bar app does
-/// not keep ~0.5 GB of Core ML models resident between takes.
-private let idleUnloadSeconds: UInt64 = 120
+/// Unloaded this long after the last transcription or prewarm, so a
+/// menu-bar app does not keep ~0.5 GB of Core ML models resident when idle,
+/// while takes a few minutes apart still find the model loaded. Rust
+/// lengthens it, or turns it off, with `clipy_pk_set_idle_unload`.
+private let defaultIdleUnloadSeconds: UInt64 = 300
+/// The longest idle unload Rust may ask for (a week), so the nanoseconds
+/// below never overflow.
+private let maxIdleUnloadSeconds: UInt64 = 7 * 24 * 60 * 60
 
 private func modelVersion(for code: Int32) -> AsrModelVersion? {
     switch code {
@@ -182,7 +194,8 @@ private let pinnedRevisions: [String: String] = [
 /// metadata files are left to FluidAudio's size check.
 private let pinnedWeights: [Int32: (folder: String, files: [String: String])] = [
     4: (
-        folder: "parakeet-ultra-coreml",
+        // FluidAudio's `Repo.parakeetUltra.folderName`: the repo name without `-coreml`.
+        folder: "parakeet-ultra",
         files: [
             "Encoder.mlmodelc/weights/weight.bin":
                 "315ba01f33cadbf601d43ac7f5c86208b7aa75fdaa34705c9869d5abe3521c9b",
@@ -327,30 +340,77 @@ private func runBlocking<T>(
     return waiter.take() ?? .failure(Failure(message: "Parakeet stopped without a result."))
 }
 
-/// FluidAudio's download runs one operation per model file (preprocessor,
-/// encoder, decoder, joint), each reporting its own 0...1. This turns that
-/// into one rising fraction, weighted roughly by file size (the encoder is
-/// ~95% of the bytes for v2, v3 and Ultra).
+/// Turns FluidAudio 0.18.5's download progress into one rising fraction.
+///
+/// What FluidAudio reports (`Shared/Download/ProgressReporter.swift`): every
+/// `ModelHub.loadModels` call is one sequence from 0 to 1, the repository's
+/// files downloading over 0...0.5 (by bytes, as they arrive) and Core ML
+/// compiling over 0.5...1, ending with `.compiling(modelName: "")`.
+///
+/// - `AsrModels.download` makes one such call per model file (preprocessor,
+///   encoder, decoder, joint), and the FIRST one downloads the whole
+///   repository (~465 MB): it checks every required file, not just its own.
+///   The other calls find the cache complete and only compile. So the bytes
+///   all arrive inside 0...`downloadCeiling` (0.5) of the first call, and
+///   each later call starts again from 0.5 (`.downloading` with no files).
+/// - `CtcModels.download` (the keyword spotter) scales its two calls into one
+///   sequence itself, so its bytes arrive inside 0...0.25 and the rest is
+///   compiling.
+///
+/// The previous version assumed each file reported its own 0...1 and gave the
+/// first file 1% of the bar, so the whole download read 0% and the bar then
+/// jumped to 77% when the encoder finished compiling. Here the bytes fill
+/// `downloadShare` of the bar and compiling the rest.
 private final class ProgressSmoother: @unchecked Sendable {
+    /// Share of the bar the bytes take; compiling for the Neural Engine is
+    /// the rest (tens of seconds on a first install).
+    private static let downloadShare = 0.85
+
     private let lock = NSLock()
-    private let weights: [Double] = [0.01, 0.93, 0.04, 0.02]
-    private var stage = -1
-    private var last = 0.0
+    /// Where the download phase ends in each reported sequence.
+    private let downloadCeiling: Double
+    /// Separate `loadModels` calls, each ending in `.compiling("")`, or nil
+    /// when the sequence is already one 0...1 (the spotter).
+    private let compileSteps: Int?
+    private var downloaded = 0.0
+    private var compiled = 0.0
+    private var finishedSteps = 0
     private var reported = 0.0
+
+    init(downloadCeiling: Double, compileSteps: Int?) {
+        self.downloadCeiling = downloadCeiling
+        self.compileSteps = compileSteps
+    }
 
     func overall(_ progress: DownloadProgress) -> Double {
         lock.lock(); defer { lock.unlock() }
         let fraction = min(max(progress.fractionCompleted, 0), 1)
-        var restarted = fraction + 0.05 < last
-        if case .listing = progress.phase, last > 0 { restarted = true }
-        if stage < 0 || restarted {
-            stage = min(stage + 1, weights.count - 1)
+        switch progress.phase {
+        case .listing:
+            break
+        case .downloading(_, let totalFiles) where totalFiles > 0:
+            downloaded = max(downloaded, min(fraction / downloadCeiling, 1))
+        case .downloading:
+            // No files to fetch: the cache is complete (a later call, or a
+            // model already on disk).
+            downloaded = 1
+            readCompile(fraction)
+        case .compiling(let name):
+            downloaded = 1
+            if compileSteps != nil, name.isEmpty { finishedSteps += 1 }
+            readCompile(fraction)
         }
-        last = fraction
-        let before = weights.prefix(stage).reduce(0, +)
-        let value = min(before + weights[stage] * fraction, 0.99)
-        reported = max(reported, value)
+        let value = Self.downloadShare * downloaded + (1 - Self.downloadShare) * compiled
+        reported = max(reported, min(value, 0.99))
         return reported
+    }
+
+    private func readCompile(_ fraction: Double) {
+        if let steps = compileSteps {
+            compiled = max(compiled, min(Double(finishedSteps) / Double(max(steps, 1)), 1))
+        } else if fraction > downloadCeiling {
+            compiled = max(compiled, min((fraction - downloadCeiling) / (1 - downloadCeiling), 1))
+        }
     }
 }
 
@@ -366,52 +426,115 @@ private actor EngineCache {
     private var spotter: CtcModels?
     private var session: VocabularyBoostingSession?
     private var sessionKey = ""
+    /// Loads in flight, shared: an actor is re-entrant at every `await`, so
+    /// without these a transcription arriving during a prewarm would start a
+    /// second load of the same files.
+    private var loading: (version: AsrModelVersion, task: Task<AsrManager, Error>)?
+    private var building: (key: String, task: Task<VocabularyBoostingSession, Error>)?
+    /// Bumped by every unload. A load that finishes after an unload is
+    /// returned to its caller but not kept, so Remove model or the idle
+    /// unload is never undone by a load that was already running.
+    private var epoch = 0
+    /// Seconds after the last use before everything is dropped; `nil`
+    /// keeps it loaded (`clipy_pk_set_idle_unload`).
+    private var idleUnloadSeconds: UInt64? = defaultIdleUnloadSeconds
+    /// Transcriptions running now. Memory pressure never drops a model
+    /// one of them is using.
+    private var busy = 0
+
+    func enter() { busy += 1 }
+    func leave() { busy = max(0, busy - 1) }
+
+    /// Changes the idle unload. Timers scheduled under the old value are
+    /// cancelled (bumping `generation` fails their `unload(ifStill:)`), so
+    /// turning keep-loaded on cannot be undone by a five-minute timer the
+    /// first dictation started. A new value starts counting now.
+    func setIdleUnload(seconds: UInt64?) {
+        idleUnloadSeconds = seconds
+        generation += 1
+        scheduleUnload()
+    }
+
+    /// Critical memory pressure: drops what is loaded unless a load or a
+    /// transcription is running. The next dictation loads it again.
+    func releaseForMemoryPressure() async {
+        guard busy == 0, loading == nil, building == nil else { return }
+        await unload(ifStill: generation)
+    }
 
     /// A boosting session for `terms`, reused while the dictionary (`key`)
     /// stays the same. Call only when `boostFilesPresent()`.
     func boostingSession(terms: [CustomVocabularyTerm], key: String) async throws -> VocabularyBoostingSession {
         generation += 1
         if let session, sessionKey == key { return session }
-        let models: CtcModels
-        if let spotter {
-            models = spotter
-        } else {
-            models = try await CtcModels.load(
-                from: CtcModels.defaultCacheDirectory(for: boostVariant), variant: boostVariant)
-            spotter = models
+        if let building, building.key == key { return try await building.task.value }
+        let startedEpoch = epoch
+        let loadedSpotter = spotter
+        let task = Task { () throws -> (CtcModels, VocabularyBoostingSession) in
+            let models: CtcModels
+            if let loadedSpotter {
+                models = loadedSpotter
+            } else {
+                models = try await CtcModels.load(
+                    from: CtcModels.defaultCacheDirectory(for: boostVariant), variant: boostVariant)
+            }
+            let made = try await VocabularyBoostingSession(
+                vocabulary: CustomVocabularyContext(terms: terms),
+                ctcModels: models,
+                thresholds: .init(cbw: 0, minSimilarity: 0.7)
+            )
+            return (models, made)
         }
-        let made = try await VocabularyBoostingSession(
-            vocabulary: CustomVocabularyContext(terms: terms),
-            ctcModels: models,
-            thresholds: .init(cbw: 0, minSimilarity: 0.7)
-        )
-        session = made
-        sessionKey = key
+        building = (key, Task { try await task.value.1 })
+        defer { if building?.key == key { building = nil } }
+        let (models, made) = try await task.value
+        if epoch == startedEpoch {
+            spotter = models
+            session = made
+            sessionKey = key
+        }
         return made
     }
 
     func loadedManager(for version: AsrModelVersion) async throws -> AsrManager {
         generation += 1
         if let current, loadedVersion == version { return current }
-        await current?.cleanup()
-        current = nil
-        loadedVersion = nil
+        if let loading, loading.version == version { return try await loading.task.value }
         let directory = AsrModels.defaultCacheDirectory(for: version)
         guard AsrModels.modelsExist(at: directory, version: version) else {
             throw Failure(message: "The Parakeet model is not downloaded. Download it in Settings → Transcription.")
         }
-        let models = try await AsrModels.load(from: directory, version: version)
-        let loaded = AsrManager(config: .default)
-        try await loaded.loadModels(models)
-        current = loaded
-        loadedVersion = version
+        // Everything below is registered before the first `await`, so a
+        // call that arrives meanwhile shares this load instead of starting
+        // its own.
+        let previous = current
+        current = nil
+        loadedVersion = nil
+        let startedEpoch = epoch
+        let task = Task { () throws -> AsrManager in
+            await previous?.cleanup()
+            let models = try await AsrModels.load(from: directory, version: version)
+            let loaded = AsrManager(config: .default)
+            try await loaded.loadModels(models)
+            return loaded
+        }
+        loading = (version, task)
+        defer { if loading?.version == version { loading = nil } }
+        let loaded = try await task.value
+        // Kept only when nothing unloaded or replaced it meanwhile; otherwise
+        // it serves this call and is released with it.
+        if epoch == startedEpoch, current == nil {
+            current = loaded
+            loadedVersion = version
+        }
         return loaded
     }
 
     func scheduleUnload() {
+        guard let seconds = idleUnloadSeconds else { return }
         let scheduled = generation
         Task {
-            try? await Task.sleep(nanoseconds: idleUnloadSeconds * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
             await self.unload(ifStill: scheduled)
         }
     }
@@ -419,6 +542,9 @@ private actor EngineCache {
     /// Drops everything loaded, before Remove deletes the files.
     func unloadNow() async {
         generation += 1
+        epoch += 1
+        loading = nil
+        building = nil
         session = nil
         sessionKey = ""
         spotter = nil
@@ -428,7 +554,9 @@ private actor EngineCache {
     }
 
     private func unload(ifStill scheduled: Int) async {
-        guard scheduled == generation else { return }
+        // A transcription still running schedules its own unload when done.
+        guard scheduled == generation, busy == 0 else { return }
+        epoch += 1
         session = nil
         sessionKey = ""
         spotter = nil
@@ -489,7 +617,9 @@ public func clipy_pk_download(
     _ = pinRevisions
     guard let version = modelVersion(for: code) else { return copyOut("Unknown Parakeet model.") }
     let callbacks = Callbacks(context: context, progress: progress, cancelled: cancelled)
-    let smoother = ProgressSmoother()
+    // One `loadModels` call per model file (`AsrModels.download`).
+    let smoother = ProgressSmoother(downloadCeiling: 0.5, compileSteps: version.hasFusedEncoder ? 3 : 4)
+    let spotterSmoother = ProgressSmoother(downloadCeiling: 0.25, compileSteps: nil)
     let tdtPresent = AsrModels.modelsExist(at: AsrModels.defaultCacheDirectory(for: version), version: version)
     let wantsSpotter = boostsDictionary(code) && !boostFilesPresent()
     // The share of the bar the model's own files take; the rest is the spotter.
@@ -524,7 +654,7 @@ public func clipy_pk_download(
             try await CtcModels.download(
                 variant: boostVariant,
                 progressHandler: { report in
-                    let part = min(max(report.fractionCompleted, 0), 1)
+                    let part = spotterSmoother.overall(report)
                     let fraction = min(tdtShare + (1 - tdtShare) * part, 0.99)
                     waiter.ifOpen { callbacks.progress?(callbacks.context, fraction) }
                 }
@@ -549,6 +679,66 @@ public func clipy_pk_unload() {
     let callbacks = Callbacks(context: nil, progress: nil, cancelled: nil)
     let _: Result<Void, Error> = runBlocking(callbacks) { _ in
         await EngineCache.shared.unloadNow()
+    }
+}
+
+/// Sets how long the loaded models stay after their last use: `seconds`
+/// greater than 0, or 0 and less to keep them until the app quits. Also
+/// starts watching for critical memory pressure, which drops them while
+/// nothing is transcribing. Returns at once.
+@_cdecl("clipy_pk_set_idle_unload")
+public func clipy_pk_set_idle_unload(_ seconds: Int64) {
+    memoryPressureWatch.resume()
+    let idle: UInt64? = seconds > 0 ? min(UInt64(seconds), maxIdleUnloadSeconds) : nil
+    Task.detached(priority: .utility) {
+        await EngineCache.shared.setIdleUnload(seconds: idle)
+    }
+}
+
+/// Critical memory pressure drops the loaded models (`EngineCache`).
+/// Started once, by the first `clipy_pk_set_idle_unload`.
+private let memoryPressureWatch = MemoryPressureWatch()
+
+private final class MemoryPressureWatch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var started = false
+    private let source = DispatchSource.makeMemoryPressureSource(
+        eventMask: .critical, queue: .global(qos: .utility))
+
+    init() {
+        source.setEventHandler {
+            Task.detached(priority: .utility) {
+                await EngineCache.shared.releaseForMemoryPressure()
+            }
+        }
+    }
+
+    func resume() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !started else { return }
+        started = true
+        source.resume()
+    }
+}
+
+/// Starts loading model `code` and, for a model that boosts the dictionary,
+/// the keyword spotter and the boosting session for `termsJson`, then
+/// returns without waiting. A transcription that starts meanwhile shares
+/// those loads. Optional for Rust: an older library without it still works.
+@_cdecl("clipy_pk_prewarm")
+public func clipy_pk_prewarm(_ code: Int32, _ termsJson: UnsafePointer<CChar>?) {
+    guard let version = modelVersion(for: code) else { return }
+    // Copied before returning to the caller.
+    let boost: (terms: [CustomVocabularyTerm], key: String) =
+        boostsDictionary(code) ? boostTerms(termsJson) : (terms: [], key: "")
+    Task.detached(priority: .userInitiated) {
+        if (try? await EngineCache.shared.loadedManager(for: version)) != nil,
+           !boost.terms.isEmpty, boostFilesPresent()
+        {
+            _ = try? await EngineCache.shared.boostingSession(terms: boost.terms, key: boost.key)
+        }
+        await EngineCache.shared.scheduleUnload()
     }
 }
 
@@ -577,6 +767,8 @@ public func clipy_pk_transcribe(
         boostsDictionary(code) ? boostTerms(termsJson) : (terms: [], key: "")
     let callbacks = Callbacks(context: context, progress: nil, cancelled: cancelled)
     let result: Result<[String: Any], Error> = runBlocking(callbacks) { _ in
+        await EngineCache.shared.enter()
+        defer { Task { await EngineCache.shared.leave() } }
         let manager = try await EngineCache.shared.loadedManager(for: version)
         defer { Task { await EngineCache.shared.scheduleUnload() } }
         try Task.checkCancellation()

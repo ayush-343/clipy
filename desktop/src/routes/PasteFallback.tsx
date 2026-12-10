@@ -8,6 +8,7 @@ import {
 } from "../lib/bridge";
 import { Icon } from "../components/recorder/ui";
 import { useDesktopT } from "../lib/messages";
+import { isLinux } from "../lib/platform";
 
 /**
  * The corner pop-up shown when a Talk take's paste may not have landed
@@ -22,10 +23,13 @@ export default function PasteFallback() {
 
   useEffect(() => {
     let active = true;
+    let receivedLiveFallback = false;
     let unlisten: (() => void) | undefined;
     // A window reused for the next take gets the event; a new one reads the
     // current text once its page has loaded.
     void onPasteFallbackShow((next) => {
+      if (!active) return;
+      receivedLiveFallback = true;
       setFallback(next);
       setCopied(false);
     }).then((fn) => {
@@ -34,7 +38,8 @@ export default function PasteFallback() {
     });
     getPasteFallback()
       .then((current) => {
-        if (active && current) setFallback(current);
+        // A reply to the initial read can arrive after a newer live event.
+        if (active && !receivedLiveFallback && current) setFallback(current);
       })
       .catch(() => {});
     return () => {
@@ -69,7 +74,12 @@ export default function PasteFallback() {
           <div className="min-w-0 flex-1">
             <p className="text-[13px] font-bold leading-tight">{t(`pasteFallback.title.${fallback.kind}`)}</p>
             <p className="mt-0.5 text-[11.5px] leading-snug text-ink-secondary">
-              {t(`pasteFallback.reasons.${fallback.reason}`)}
+              {t(
+                // Linux has no Accessibility switch; it cannot paste on Wayland.
+                isLinux && fallback.reason === "noAccessibility"
+                  ? "pasteFallback.reasons.noAccessibilityLinux"
+                  : `pasteFallback.reasons.${fallback.reason}`,
+              )}
             </p>
           </div>
           <button

@@ -291,6 +291,10 @@ pub struct VideoOptionsDto {
     /// Target capture and output frame rate (`30` or `60`, defaulting to `30`).
     #[serde(default)]
     pub fps: Option<u32>,
+    /// A Show take moves to the display the user points at
+    /// (`capture::display_follow`). Set only by Talk, never saved or sent.
+    #[serde(skip)]
+    pub follow_pointer: bool,
 }
 
 impl VideoOptionsDto {
@@ -312,6 +316,7 @@ impl Default for VideoOptionsDto {
             max_height: None,
             window_capture: WindowCaptureModeDto::default(),
             fps: Some(30),
+            follow_pointer: false,
         }
     }
 }
@@ -683,6 +688,7 @@ fn default_recording_video_options() -> VideoOptionsDto {
         max_height: Some(720),
         window_capture: WindowCaptureModeDto::default(),
         fps: Some(30),
+        follow_pointer: false,
     }
 }
 
@@ -912,6 +918,7 @@ mod tests {
                 max_height: Some(720),
                 window_capture: WindowCaptureModeDto::Area,
                 fps: Some(30),
+                follow_pointer: false,
             },
             webcam: WebcamCaptureDto {
                 enabled: true,

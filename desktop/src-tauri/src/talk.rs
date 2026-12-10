@@ -16,7 +16,10 @@
 //!   dictation take, since holding Control is how it is started.
 //! - Hold a key to talk; letting go stops the take and pastes.
 //! - Double-tap it to talk hands-free; tap it once more to stop and paste.
-//! - Esc throws the take away and pastes nothing.
+//! - Esc throws the take away and pastes nothing. While a take lives (from
+//!   its start until it pastes or is thrown away) Esc is Clipy's alone: the
+//!   app in front never sees it, so cancelling a take cannot also interrupt
+//!   that app (in Claude, Esc stops the running turn). `esc_swallow.rs`.
 //! - While showing, hold Control to point, exactly as in any recording.
 //!
 //! Rules this module keeps:
@@ -25,9 +28,10 @@
 //! - It never starts over a recording that is already running (a person's
 //!   or an agent's), and a take stopped from the recording controls still
 //!   pastes, since the user asked for it.
-//! - The paste waits a few seconds for the transcript and never for moment
-//!   selection: the AREC path is usable at once (it says Preparing) and is
-//!   updated in place, which is what an agent reads.
+//! - The paste never waits for moment selection, and waits for a
+//!   downloaded model only briefly (`FINAL_WORDS_WAIT`): past that it pastes
+//!   the words already heard live. The AREC path is usable at once (it says
+//!   Preparing) and is updated in place, which is what an agent reads.
 //! - A failure never loses a show take; it stays in Local recordings, and the
 //!   notification says what happened. A dictation keeps nothing: its audio
 //!   lives in memory until the paste.
@@ -36,10 +40,12 @@
 //!
 //! Windows: Show and Dictate. The keys are read by
 //! polling `GetAsyncKeyState` every 15 ms, the same model as the Mac's
-//! `CGEventSourceKeyState` polling, into the same `TalkTracker`: no
-//! low-level keyboard hook, so Clipy can never slow down or swallow anyone's
-//! typing (Windows removes a hook that answers slowly, and every keystroke
-//! system-wide waits on it). Dictation's words come from the model
+//! `CGEventSourceKeyState` polling, into the same `TalkTracker`: the keys
+//! are never read through a low-level keyboard hook, so Clipy cannot slow
+//! down anyone's typing (Windows removes a hook that answers slowly, and
+//! every keystroke system-wide waits on it). The one hook is the Esc filter
+//! of a live take (`esc_swallow.rs`), on its own thread and only for the
+//! length of the take. Dictation's words come from the model
 //! downloaded in Settings → Transcription, run on the PC after the release;
 //! a Show take is a Local take transcribed by that model or by Clipy. Both
 //! paste with Ctrl+V (`SendInput`). Allowed Windows keys: Ctrl, Right Ctrl
@@ -48,6 +54,19 @@
 //! Alt is refused (letting it go alone opens the focused app's menu, which
 //! would take the paste), and so is the Windows key (Win+H is Windows' own
 //! voice typing, and Win+letter shortcuts are everywhere).
+//!
+//! Linux (X11): the Windows design, run by the same code (`win`). The keys
+//! are polled every 15 ms with the core protocol's `QueryKeymap` (which keys
+//! are down, never what was typed; no XRecord, no input device opened,
+//! and no grab except Esc while a take lives, `esc_swallow.rs`), mapped to
+//! the Windows key codes (`x11_keys`) so `win_read_keys` and
+//! `win_captured_key` read them unchanged. It is opt in: no key is set
+//! until the user picks one in Settings → Shortcuts, and until then nothing
+//! reads the keyboard. The same keys as Windows are allowed (Alt opens menus
+//! and Super belongs to the desktop here too). Dictation uses the model of
+//! Clipy Local's transcription settings when it is downloaded, else the one
+//! chosen in Settings → Transcription. Wayland gives no app the keyboard
+//! state, so talk is off there.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -80,12 +99,19 @@ const EXTERNAL_STOP_WAIT: Duration = Duration::from_secs(10);
 /// path without it.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const WORDS_WAIT: Duration = Duration::from_secs(6);
+/// How long a show take's paste waits for the final words before pasting
+/// the words already saved. Parakeet normally finishes well inside this; a
+/// cold or slow model no longer holds the paste.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const FINAL_WORDS_WAIT: Duration = Duration::from_millis(1200);
 
 /// The show key (words and recording). The name predates dictation.
 const KEY_STORE: &str = "talk_key";
 const DICTATE_KEY_STORE: &str = "dictate_key";
 /// Pause playing media for the length of a take. Off unless turned on.
 const PAUSE_MEDIA_STORE: &str = "talk_pause_media";
+/// Play a short sound when a take starts and ends. On unless turned off.
+const SOUNDS_STORE: &str = "talk_sounds";
 
 /// The two kinds of talk take, each with its own key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -384,9 +410,16 @@ pub(crate) const MAC_DEFAULT_KEYS: (TalkKey, TalkKey) = (TalkKey::Option, TalkKe
 /// Win+H voice typing, to Windows.
 pub(crate) const WINDOWS_DEFAULT_KEYS: (TalkKey, TalkKey) = (TalkKey::RightShift, TalkKey::RightControl);
 
+/// Linux's keys: the Windows pair, for the same reasons (Alt opens menus
+/// when let go, Super opens the desktop's overview). They apply only once
+/// the user has turned talk on (`linux_keys`).
+pub(crate) const LINUX_DEFAULT_KEYS: (TalkKey, TalkKey) = WINDOWS_DEFAULT_KEYS;
+
 #[cfg(target_os = "windows")]
 const DEFAULT_KEYS: (TalkKey, TalkKey) = WINDOWS_DEFAULT_KEYS;
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+const DEFAULT_KEYS: (TalkKey, TalkKey) = LINUX_DEFAULT_KEYS;
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 const DEFAULT_KEYS: (TalkKey, TalkKey) = MAC_DEFAULT_KEYS;
 
 /// Both keys, with this platform's defaults applied.
@@ -418,12 +451,23 @@ pub(crate) fn windows_keys(show: Option<TalkKey>, dictate: Option<TalkKey>) -> (
     resolve_keys_from(allowed(show), allowed(dictate), WINDOWS_DEFAULT_KEYS)
 }
 
+/// Linux: talk is opt in, so a key never set reads as Off (nothing polls
+/// the keyboard until the user picks a key), and a key Linux cannot use
+/// (a Mac key name in settings copied over) reads as Off too.
+pub(crate) fn linux_keys(show: Option<TalkKey>, dictate: Option<TalkKey>) -> (TalkKey, TalkKey) {
+    let chosen =
+        |key: Option<TalkKey>| Some(key.filter(|key| win_allowed(*key)).unwrap_or(TalkKey::Off));
+    resolve_keys_from(chosen(show), chosen(dictate), LINUX_DEFAULT_KEYS)
+}
+
 /// The show key and the dictate key.
 pub(crate) fn talk_keys(app: &AppHandle) -> (TalkKey, TalkKey) {
     let show = stored_key(app, KEY_STORE);
     let dictate = stored_key(app, DICTATE_KEY_STORE);
     if cfg!(target_os = "windows") {
         windows_keys(show, dictate)
+    } else if cfg!(target_os = "linux") {
+        linux_keys(show, dictate)
     } else {
         resolve_keys(show, dictate)
     }
@@ -453,16 +497,47 @@ pub(crate) fn pause_media(app: &AppHandle) -> bool {
         .unwrap_or(false)
 }
 
+pub(crate) fn sounds_on(app: &AppHandle) -> bool {
+    app.store(crate::commands::SETTINGS_STORE)
+        .ok()
+        .and_then(|s| s.get(SOUNDS_STORE))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+/// Plays `sound` unless the user turned talk sounds off.
+fn cue(app: &AppHandle, sound: crate::sound_cue::Cue) {
+    if sounds_on(app) {
+        crate::sound_cue::play(sound);
+    }
+}
+
+/// The sound a take makes as it ends: Stop when it will paste, Cancel when
+/// it is thrown away (Esc, or too short to keep), none when a recording took
+/// over a dictation (that recording has its own feedback).
+fn end_cue(stopped: bool, interrupted: bool, accidental: bool) -> Option<crate::sound_cue::Cue> {
+    use crate::sound_cue::Cue;
+    if interrupted {
+        None
+    } else if stopped && !accidental {
+        Some(Cue::Stop)
+    } else {
+        Some(Cue::Cancel)
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TalkSettingsDto {
-    /// False where talk is not built yet (everything but macOS and Windows).
+    /// False where talk is not built yet, or cannot run (Clipy Local on
+    /// Windows, Wayland).
     supported: bool,
     /// Show (words and a recording) is built here.
     show_supported: bool,
     /// Pausing media during a take is built here: macOS only for now.
     pause_media_supported: bool,
-    /// `mac` or `windows`: which keys Settings offers and how it names them.
+    /// `mac`, `windows` or `linux`: which keys Settings offers and how it
+    /// names them. Linux offers Windows' keys.
     platform: &'static str,
     /// The show key: words and recording.
     key: &'static str,
@@ -470,6 +545,8 @@ pub struct TalkSettingsDto {
     dictate_key: &'static str,
     /// Pause Apple Music, Spotify or the TV app while a take runs.
     pause_media: bool,
+    /// Play a sound when a take starts, ends or is thrown away.
+    sounds: bool,
     /// What macOS does on a Fn press: `nothing`, `input_source`, `emoji`,
     /// `dictation`, or `None` when it could not be read. Anything but
     /// `nothing` opens on top of a Fn take, so Settings says how to change it.
@@ -483,10 +560,17 @@ pub fn get_talk_settings(app: AppHandle) -> TalkSettingsDto {
         supported: supported_here(),
         show_supported: supported_here(),
         pause_media_supported: cfg!(target_os = "macos"),
-        platform: if cfg!(target_os = "windows") { "windows" } else { "mac" },
+        platform: if cfg!(target_os = "windows") {
+            "windows"
+        } else if cfg!(target_os = "linux") {
+            "linux"
+        } else {
+            "mac"
+        },
         key: show.as_str(),
         dictate_key: dictate.as_str(),
         pause_media: pause_media(&app),
+        sounds: sounds_on(&app),
         fn_usage: fn_usage(),
     }
 }
@@ -497,6 +581,7 @@ pub fn set_talk_settings(
     key: Option<String>,
     dictate_key: Option<String>,
     pause_media: Option<bool>,
+    sounds: Option<bool>,
 ) -> Result<(), String> {
     let store = app
         .store(crate::commands::SETTINGS_STORE)
@@ -528,6 +613,9 @@ pub fn set_talk_settings(
         }
         store.set(PAUSE_MEDIA_STORE, serde_json::json!(on));
     }
+    if let Some(on) = sounds {
+        store.set(SOUNDS_STORE, serde_json::json!(on));
+    }
     store.save().map_err(|e| e.to_string())?;
     if pause_media == Some(true) {
         // Ask for Automation access now, not during the first take.
@@ -538,9 +626,32 @@ pub fn set_talk_settings(
 
 /// Whether talk is built here: macOS, and the official Windows app. Clipy
 /// Local on Windows keeps its own transcription settings, which Dictate does
-/// not read yet, so it has no Dictate key.
+/// not read yet, so it has no Dictate key. Linux reads them
+/// (`dictate_model`), and runs on X11 only: Wayland shows no app which
+/// keys are down.
 fn supported_here() -> bool {
-    cfg!(target_os = "macos") || false
+    cfg!(target_os = "macos") || false || linux_supported()
+}
+
+#[cfg(target_os = "linux")]
+fn linux_supported() -> bool {
+    crate::linux_x11::session_type() != "wayland"
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_supported() -> bool {
+    false
+}
+
+/// Settings' answer to a key this platform cannot talk with.
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+fn unsupported_key_message() -> String {
+    if cfg!(target_os = "linux") {
+        // Windows' names the Windows key and Win+H.
+        crate::i18n::t("errors.talkKeyUnsupportedLinux")
+    } else {
+        crate::i18n::t("errors.talkKeyUnsupportedWindows")
+    }
 }
 
 /// Whether this platform can use `key` for `kind`. Off is always allowed.
@@ -562,6 +673,13 @@ fn key_allowed_here(key: TalkKey, kind: TalkKind) -> Result<(), String> {
             Ok(())
         } else {
             Err(crate::i18n::t("errors.talkKeyUnsupportedWindows"))
+        };
+    }
+    if cfg!(target_os = "linux") && supported_here() {
+        return if win_allowed(key) {
+            Ok(())
+        } else {
+            Err(unsupported_key_message())
         };
     }
     Err("Talk to your agent is not available on this platform".into())
@@ -590,12 +708,12 @@ pub async fn capture_talk_key(
         };
         let value = Some(key.as_str().to_string());
         match kind {
-            TalkKind::Show => set_talk_settings(app, value, None, None)?,
-            TalkKind::Dictate => set_talk_settings(app, None, value, None)?,
+            TalkKind::Show => set_talk_settings(app, value, None, None, None)?,
+            TalkKind::Dictate => set_talk_settings(app, None, value, None, None)?,
         }
         Ok(Some(key.as_str()))
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         let captured = tauri::async_runtime::spawn_blocking(win::capture_key)
             .await
@@ -605,12 +723,12 @@ pub async fn capture_talk_key(
         };
         let value = Some(key.as_str().to_string());
         match kind {
-            TalkKind::Show => set_talk_settings(app, value, None, None)?,
-            TalkKind::Dictate => set_talk_settings(app, None, value, None)?,
+            TalkKind::Show => set_talk_settings(app, value, None, None, None)?,
+            TalkKind::Dictate => set_talk_settings(app, None, value, None, None)?,
         }
         Ok(Some(key.as_str()))
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = (app, kind);
         Err("Talk to your agent is not available on this platform".into())
@@ -621,7 +739,7 @@ pub async fn capture_talk_key(
 pub fn cancel_talk_key_capture() {
     #[cfg(target_os = "macos")]
     mac::cancel_capture();
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     win::cancel_capture();
 }
 
@@ -657,26 +775,26 @@ pub(crate) fn take_in_progress() -> bool {
     {
         mac::session_active()
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         win::session_active()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         false
     }
 }
 
 /// Starts the key watcher. Safe to call once at launch; does nothing off
-/// macOS and Windows.
+/// macOS, Windows and Linux.
 pub fn init(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     mac::init(app);
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     if supported_here() {
         win::init(app);
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     let _ = app;
 }
 
@@ -774,21 +892,103 @@ fn words_settled(stage: &str) -> Option<bool> {
     }
 }
 
-/// The words of a take's transcript once it has settled, for the paste.
+/// The words for a show take's paste. The final words win when they settle
+/// within `FINAL_WORDS_WAIT`; after that, the take's complete live words
+/// (the Mac's live Apple Speech pass, saved cleaned and spelled before a
+/// downloaded model re-transcribes, `local::talk_live_words`) are pasted
+/// rather than holding the paste for the model. Partial words are never
+/// pasted. With no live words it keeps waiting until `wait`. The AREC fills
+/// in with the final words either way, and says Preparing until then.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 async fn wait_for_words(dir: &Path, wait: Duration) -> Words {
-    let deadline = std::time::Instant::now() + wait;
+    let started = std::time::Instant::now();
     loop {
         match crate::local::read_status(dir).and_then(|s| words_settled(&s.stage)) {
             Some(true) => return Words::Done(crate::local::transcript_words(dir)),
-            Some(false) => return Words::NotReady,
+            Some(false) => {
+                return crate::local::talk_live_words(dir)
+                    .map_or(Words::NotReady, |words| Words::Done(Some(words)))
+            }
             None => {}
         }
-        if std::time::Instant::now() >= deadline {
+        if started.elapsed() >= FINAL_WORDS_WAIT {
+            if let Some(words) = crate::local::talk_live_words(dir) {
+                return Words::Done(Some(words));
+            }
+        }
+        if started.elapsed() >= wait {
             return Words::NotReady;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// Starts loading the chosen model while the user is still talking, so the
+/// words come back without the model's load time after the key is let go.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) fn prewarm_model(app: &AppHandle) {
+    if let Some(model) = crate::transcription_models::chosen_model(app) {
+        tauri::async_runtime::spawn_blocking(move || {
+            let words = crate::transcription_dictionary::saved_prompt_words();
+            crate::transcription_models::prewarm(model, &words);
+        });
+    }
+}
+
+/// Linux: the same, with the model dictation will use.
+#[cfg(target_os = "linux")]
+pub(crate) fn prewarm_model(app: &AppHandle) {
+    if let Some(model) = dictate_model(app) {
+        tauri::async_runtime::spawn_blocking(move || {
+            let words = crate::transcription_dictionary::saved_prompt_words();
+            crate::transcription_models::prewarm(model, &words);
+        });
+    }
+}
+
+/// The downloaded model a dictation is transcribed with, or `None` when
+/// there is none to use. Windows: the one chosen in Settings →
+/// Transcription. Linux: the model Clipy Local's own transcription settings
+/// use, when they are set to a model on this computer and it is installed,
+/// else the Settings → Transcription choice. A provider in those settings is
+/// never used: dictated words stay on the computer.
+#[cfg(target_os = "windows")]
+fn dictate_model(app: &AppHandle) -> Option<crate::transcription_models::ChosenModel> {
+    crate::transcription_models::chosen_model(app)
+}
+
+#[cfg(target_os = "linux")]
+fn dictate_model(app: &AppHandle) -> Option<crate::transcription_models::ChosenModel> {
+    if let Some(model) = crate::local::settings::local_dictation_model(app) {
+        return Some(crate::transcription_models::ChosenModel::Sherpa(model));
+    }
+    crate::transcription_models::chosen_model(app)
+}
+
+/// Windows: what Dictate says when there is no model.
+#[cfg(target_os = "windows")]
+fn needs_model_message() -> String {
+    crate::i18n::t("notifications.dictateNeedsModelWindows")
+}
+
+/// Linux: Windows' says "this PC".
+#[cfg(target_os = "linux")]
+fn needs_model_message() -> String {
+    crate::i18n::t("notifications.dictateNeedsModelLinux")
+}
+
+/// Records the take, pastes it and offers Copy when the paste may not have
+/// landed: `paste_fallback::deliver` on Windows and Linux (on Linux the
+/// paste is an XTest Ctrl+V into the window that was in front).
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+async fn deliver(
+    app: &AppHandle,
+    kind: TalkKind,
+    text: &str,
+    target: Option<crate::clipboard_history::PasteTarget>,
+    released_in: Option<crate::clipboard_history::PasteTarget>,
+) -> bool {
+    crate::paste_fallback::deliver(app, kind, text, target, released_in).await
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -952,6 +1152,361 @@ pub(crate) fn win_captured_key(held: &[u16]) -> Option<Result<TalkKey, ()>> {
     }
 }
 
+/// Linux: which keys are down, read from the X server and named by their
+/// Windows key codes (`vk`), so the Windows readers work unchanged. Only
+/// the core protocol's `QueryKeymap` (a bitmap of the keys held now) and
+/// the pointer's button mask are read: no grab, no event stream, nothing
+/// typed is ever seen. Keys are named by the keymap's first keysym, read
+/// once per connection.
+#[cfg(target_os = "linux")]
+mod x11_keys {
+    use super::vk;
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant};
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConnectionExt, Window};
+    use x11rb::rust_connection::RustConnection;
+
+    /// Readings closer together than this share one round trip: a poll
+    /// reads dozens of codes at once (`vk::KEYS.any(down)`).
+    const FRESH: Duration = Duration::from_millis(4);
+    /// After the X server could not be reached, wait this long to try again.
+    const RETRY: Duration = Duration::from_secs(2);
+    /// Any key that is not one of those below: the readers only ask whether
+    /// some other key is down, never which.
+    const OTHER: u16 = 0x41;
+    const LMENU: u16 = 0xA4;
+    const RMENU: u16 = 0xA5;
+    const LWIN: u16 = 0x5B;
+    const RWIN: u16 = 0x5C;
+    /// The pointer's button bits (`KeyButMask`): left, middle, right, and
+    /// the Windows codes for them.
+    const BUTTONS: [(u16, u16); 3] = [(1 << 8, 0x01), (1 << 9, 0x04), (1 << 10, 0x02)];
+
+    pub(super) type Snapshot = [bool; 256];
+
+    struct Reader {
+        conn: RustConnection,
+        root: Window,
+        /// The Windows code of each X keycode; 0 for none.
+        codes: [u16; 256],
+    }
+
+    #[derive(Default)]
+    struct State {
+        reader: Option<Reader>,
+        failed_at: Option<Instant>,
+        read_at: Option<Instant>,
+        down: Option<Snapshot>,
+    }
+
+    thread_local! {
+        /// Per thread: the talk watcher and a Settings capture each keep
+        /// their own connection.
+        static STATE: RefCell<State> = RefCell::new(State::default());
+    }
+
+    /// Whether the key with Windows code `code` is down now. Nothing is down
+    /// while the X server cannot be reached.
+    pub(super) fn down(code: u16) -> bool {
+        STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            if state.read_at.is_none_or(|at| at.elapsed() >= FRESH) {
+                state.down = state.read();
+                state.read_at = Some(Instant::now());
+            }
+            state
+                .down
+                .is_some_and(|down| down.get(usize::from(code)).copied().unwrap_or(false))
+        })
+    }
+
+    impl State {
+        fn read(&mut self) -> Option<Snapshot> {
+            if self.reader.is_none() {
+                if self.failed_at.is_some_and(|at| at.elapsed() < RETRY) {
+                    return None;
+                }
+                match Reader::connect() {
+                    Ok(reader) => {
+                        self.reader = Some(reader);
+                        self.failed_at = None;
+                    }
+                    Err(error) => {
+                        if self.failed_at.is_none() {
+                            tracing::warn!("talk keys: X server not reachable: {error:#}");
+                        }
+                        self.failed_at = Some(Instant::now());
+                        return None;
+                    }
+                }
+            }
+            match self.reader.as_ref()?.read() {
+                Ok(down) => Some(down),
+                Err(error) => {
+                    tracing::warn!("talk keys: X server read failed: {error:#}");
+                    self.reader = None;
+                    self.failed_at = Some(Instant::now());
+                    None
+                }
+            }
+        }
+    }
+
+    impl Reader {
+        fn connect() -> anyhow::Result<Self> {
+            let (conn, screen) = crate::linux_x11::connect()?;
+            let setup = conn.setup();
+            let root = setup.roots[screen].root;
+            let (min, max) = (setup.min_keycode, setup.max_keycode);
+            let mapping = conn
+                .get_keyboard_mapping(min, max.saturating_sub(min).saturating_add(1))?
+                .reply()?;
+            let codes = code_table(min, mapping.keysyms_per_keycode, &mapping.keysyms);
+            Ok(Self { conn, root, codes })
+        }
+
+        fn read(&self) -> anyhow::Result<Snapshot> {
+            let keymap = self.conn.query_keymap()?.reply()?.keys;
+            let pointer = self.conn.query_pointer(self.root)?.reply()?;
+            Ok(snapshot(&keymap, u16::from(pointer.mask), &self.codes))
+        }
+    }
+
+    /// The Windows code of each keycode, from `GetKeyboardMapping`'s
+    /// keysyms (`per` for each keycode from `min`).
+    pub(super) fn code_table(min: u8, per: u8, keysyms: &[u32]) -> [u16; 256] {
+        let mut codes = [0u16; 256];
+        if per == 0 {
+            return codes;
+        }
+        for (i, syms) in keysyms.chunks(usize::from(per)).enumerate() {
+            let keycode = usize::from(min) + i;
+            let first = syms.iter().copied().find(|sym| *sym != 0).unwrap_or(0);
+            if let (Some(slot), Some(code)) = (codes.get_mut(keycode), vk_for_keysym(first)) {
+                *slot = code;
+            }
+        }
+        codes
+    }
+
+    /// The keys held, by Windows code, from a `QueryKeymap` bitmap and the
+    /// pointer's button mask.
+    pub(super) fn snapshot(keymap: &[u8; 32], buttons: u16, codes: &[u16; 256]) -> Snapshot {
+        let mut down = [false; 256];
+        for (keycode, code) in codes.iter().enumerate() {
+            if *code != 0 && keymap[keycode / 8] & (1 << (keycode % 8)) != 0 {
+                down[usize::from(*code)] = true;
+            }
+        }
+        for (mask, code) in BUTTONS {
+            if buttons & mask != 0 {
+                down[usize::from(code)] = true;
+            }
+        }
+        down
+    }
+
+    /// The Windows code a keysym stands for here. AltGr
+    /// (`ISO_Level3_Shift`) is Right Alt, as on Windows; Meta is Alt.
+    pub(super) fn vk_for_keysym(keysym: u32) -> Option<u16> {
+        Some(match keysym {
+            0 => return None,
+            0xffe1 => vk::LSHIFT,
+            0xffe2 => vk::RSHIFT,
+            0xffe3 => vk::LCONTROL,
+            0xffe4 => vk::RCONTROL,
+            0xffe7 | 0xffe9 => LMENU,
+            0xffe8 | 0xffea | 0xfe03 => RMENU,
+            0xffeb => LWIN,
+            0xffec => RWIN,
+            0xff1b => vk::ESCAPE,
+            // F1 to F20 (XK_F1 is 0xffbe).
+            sym @ 0xffbe..=0xffd1 => vk::F1 + (sym - 0xffbe) as u16,
+            _ => OTHER,
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::{win_captured_key, win_read_keys, TalkKey};
+        use super::*;
+
+        /// A US keymap's keycodes for the keys used below (evdev numbering).
+        const SHIFT_L: u8 = 50;
+        const SHIFT_R: u8 = 62;
+        const CONTROL_R: u8 = 105;
+        const ALT_L: u8 = 64;
+        const SUPER_L: u8 = 133;
+        const LETTER_A: u8 = 38;
+        const F5: u8 = 71;
+
+        fn table() -> [u16; 256] {
+            let mut keysyms = vec![0u32; 2 * 248];
+            let mut set = |keycode: u8, sym: u32| keysyms[2 * (usize::from(keycode) - 8)] = sym;
+            set(SHIFT_L, 0xffe1);
+            set(SHIFT_R, 0xffe2);
+            set(CONTROL_R, 0xffe4);
+            set(ALT_L, 0xffe9);
+            set(SUPER_L, 0xffeb);
+            set(LETTER_A, 0x61);
+            set(F5, 0xffc2);
+            code_table(8, 2, &keysyms)
+        }
+
+        fn held(keycodes: &[u8], buttons: u16) -> Snapshot {
+            let mut keymap = [0u8; 32];
+            for keycode in keycodes {
+                keymap[usize::from(*keycode) / 8] |= 1 << (keycode % 8);
+            }
+            snapshot(&keymap, buttons, &table())
+        }
+
+        #[test]
+        fn keysyms_become_the_windows_codes_the_readers_know() {
+            assert_eq!(vk_for_keysym(0xffe2), Some(vk::RSHIFT));
+            assert_eq!(vk_for_keysym(0xffe4), Some(vk::RCONTROL));
+            assert_eq!(vk_for_keysym(0xffe3), Some(vk::LCONTROL));
+            assert_eq!(vk_for_keysym(0xffbe), Some(vk::F1));
+            assert_eq!(vk_for_keysym(0xffd1), Some(vk::F20));
+            assert_eq!(vk_for_keysym(0xff1b), Some(vk::ESCAPE));
+            assert_eq!(vk_for_keysym(0xfe03), Some(RMENU));
+            assert_eq!(vk_for_keysym(0x61), Some(OTHER));
+            assert_eq!(vk_for_keysym(0), None);
+            assert!(vk::KEYS.contains(&OTHER));
+        }
+
+        #[test]
+        fn right_shift_alone_talks_and_with_a_letter_is_a_shortcut() {
+            let alone = held(&[SHIFT_R], 0);
+            let keys = win_read_keys(TalkKey::RightShift, false, |c| alone[usize::from(c)]);
+            assert!(keys.trigger && !keys.other_key && !keys.escape);
+            let typing = held(&[SHIFT_R, LETTER_A], 0);
+            let keys = win_read_keys(TalkKey::RightShift, false, |c| typing[usize::from(c)]);
+            assert!(keys.trigger && keys.other_key);
+            let left = held(&[SHIFT_L], 0);
+            let keys = win_read_keys(TalkKey::RightShift, false, |c| left[usize::from(c)]);
+            assert!(!keys.trigger);
+        }
+
+        #[test]
+        fn a_click_with_right_ctrl_is_a_shortcut() {
+            let clicking = held(&[CONTROL_R], 1 << 8);
+            let keys = win_read_keys(TalkKey::RightControl, false, |c| clicking[usize::from(c)]);
+            assert!(keys.trigger && keys.other_key);
+        }
+
+        #[test]
+        fn settings_captures_linux_keys_and_refuses_alt_and_super() {
+            let codes = |keycodes: &[u8]| -> Vec<u16> {
+                let down = held(keycodes, 0);
+                (0u16..256).filter(|c| down[usize::from(*c)]).collect()
+            };
+            assert_eq!(
+                win_captured_key(&codes(&[CONTROL_R])),
+                Some(Ok(TalkKey::RightControl))
+            );
+            assert_eq!(
+                win_captured_key(&codes(&[SHIFT_R])),
+                Some(Ok(TalkKey::RightShift))
+            );
+            assert_eq!(
+                win_captured_key(&codes(&[F5])),
+                Some(Ok(TalkKey::Function(5)))
+            );
+            assert_eq!(win_captured_key(&codes(&[ALT_L])), Some(Err(())));
+            assert_eq!(win_captured_key(&codes(&[SUPER_L])), Some(Err(())));
+            assert_eq!(win_captured_key(&codes(&[LETTER_A])), Some(Err(())));
+            assert_eq!(win_captured_key(&codes(&[])), None);
+        }
+    }
+}
+
+/// A dictation sent to "Transcribe with" Clipy cloud or the user's own key,
+/// while the model on this computer transcribes the same audio as the
+/// fallback. The cloud's words win when they arrive in time; offline, signed
+/// out, an error, silence or a slow answer all leave the local words.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+struct CloudDictation {
+    task: tauri::async_runtime::JoinHandle<
+        Option<(anyhow::Result<clipy_local_stt::Transcript>, Duration)>,
+    >,
+    cancel: clipy_local_stt::CancelToken,
+    /// When the paste stops waiting, counted from the key's release so the
+    /// local model's own time is not added to it.
+    deadline: tokio::time::Instant,
+    wait: Duration,
+}
+
+/// How long a dictation waits for the cloud before pasting the local words:
+/// a base for the round trip, plus half the dictation's length for the
+/// upload and the transcription.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+const CLOUD_DICTATION_BASE_WAIT_MS: u64 = 4_000;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+const CLOUD_DICTATION_MAX_WAIT_MS: u64 = 30_000;
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+impl CloudDictation {
+    /// Starts sending `pcm`, or `None` when the cloud is not chosen.
+    fn start(app: &AppHandle, pcm: &[f32]) -> Option<Self> {
+        if pcm.is_empty() || !crate::local::recordings_transcribed_elsewhere(app) {
+            return None;
+        }
+        let audio_ms = pcm.len() as u64 * 1000 / u64::from(crate::dictation::PCM_RATE);
+        let wait = Duration::from_millis(
+            (CLOUD_DICTATION_BASE_WAIT_MS + audio_ms / 2).min(CLOUD_DICTATION_MAX_WAIT_MS),
+        );
+        let cancel = clipy_local_stt::CancelToken::new();
+        let (app, pcm, token) = (app.clone(), pcm.to_vec(), cancel.clone());
+        let task = tauri::async_runtime::spawn_blocking(move || {
+            let started = std::time::Instant::now();
+            crate::local::transcribe_dictation_in_cloud(&app, &pcm, &token)
+                .map(|result| (result, started.elapsed()))
+        });
+        Some(CloudDictation {
+            task,
+            cancel,
+            deadline: tokio::time::Instant::now() + wait,
+            wait,
+        })
+    }
+
+    /// The cloud's words, or `None` to keep the local ones.
+    async fn heard(self) -> Option<crate::dictation::ModelHeard> {
+        let CloudDictation { task, cancel, deadline, wait } = self;
+        let (transcript, took) = match tokio::time::timeout_at(deadline, task).await {
+            Err(_) => {
+                cancel.cancel();
+                tracing::warn!(wait_ms = wait.as_millis() as u64, "cloud dictation too slow, using this computer's words");
+                return None;
+            }
+            Ok(Err(error)) => {
+                tracing::warn!("cloud dictation task failed: {error}");
+                return None;
+            }
+            Ok(Ok(None)) => return None,
+            Ok(Ok(Some((Err(error), _)))) => {
+                tracing::warn!("cloud dictation failed, using this computer's words: {error:#}");
+                return None;
+            }
+            Ok(Ok(Some((Ok(transcript), took)))) => (transcript, took),
+        };
+        let (segments, _gaps) = crate::local::merge_model_transcript(&[], &transcript);
+        // Counts and milliseconds only, never words.
+        tracing::info!(
+            engine = transcript.engine.as_str(),
+            took_ms = took.as_millis() as u64,
+            segments = segments.len(),
+            "cloud dictation transcript"
+        );
+        (!segments.is_empty()).then(|| crate::dictation::ModelHeard::Heard {
+            segments,
+            language: transcript.language.clone(),
+        })
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod mac {
     use super::*;
@@ -1000,6 +1555,10 @@ mod mac {
         started: Instant,
         /// Stop or Esc arrived while the capture was still starting.
         pending: Option<End>,
+        /// Esc is Clipy's while the take lives: the app in front never sees
+        /// it (`esc_swallow.rs`). Removed with the session, after the paste
+        /// or the discard, whichever way the take ends.
+        esc: crate::esc_swallow::EscSwallow,
     }
 
     static SESSION: parking_lot::Mutex<Option<Session>> = parking_lot::Mutex::new(None);
@@ -1010,6 +1569,12 @@ mod mac {
 
     fn session_kind() -> Option<TalkKind> {
         SESSION.lock().as_ref().map(|s| s.kind)
+    }
+
+    /// Esc as the take's filter saw it: a press it swallowed may not show in
+    /// the polled key state.
+    fn swallowed_escape() -> bool {
+        SESSION.lock().as_ref().is_some_and(|s| s.esc.escape())
     }
 
     /// Ends the session. Flare comes back with it, and the dictation pill
@@ -1184,7 +1749,9 @@ mod mac {
                 reconcile(&app, &mut trackers[i]);
                 let in_take = session_kind() == Some(kind);
                 let now_ms = clock.elapsed().as_millis() as u64;
-                match trackers[i].update(read_keys(keys[i], in_take), now_ms) {
+                let mut read = read_keys(keys[i], in_take);
+                read.escape |= in_take && swallowed_escape();
+                match trackers[i].update(read, now_ms) {
                     Some(TalkAction::Start(mode)) => {
                         if !try_begin(&app, kind) {
                             trackers[i].clear_active();
@@ -1258,9 +1825,18 @@ mod mac {
             if guard.is_some() {
                 return false;
             }
-            if app.state::<RecordingController>().dto().phase != RecordingPhase::Idle {
+            let recording = app.state::<RecordingController>();
+            if recording.dto().phase != RecordingPhase::Idle {
                 return false;
             }
+            // An update install holds this gate from its busy check through
+            // the relaunch. Holding it while the session is claimed means
+            // either the install sees this take, or this take sees the
+            // install and does not begin. Never wait: this runs on the key
+            // watcher.
+            let Ok(_restart_gate) = recording.start_restart_gate().try_lock() else {
+                return false;
+            };
             // Dictation is started by holding Control, which would otherwise
             // paint Flare over the screen for the whole take.
             crate::commands::FLARE_SUPPRESSED.store(kind == TalkKind::Dictate, Ordering::SeqCst);
@@ -1276,8 +1852,12 @@ mod mac {
                 released_in: None,
                 started: Instant::now(),
                 pending: None,
+                esc: crate::esc_swallow::EscSwallow::start("talk take"),
             });
         }
+        // First, before the microphone opens, so the key press is answered
+        // at once and the chime is not in the take.
+        cue(app, crate::sound_cue::Cue::Start);
         if pause_media(app) {
             crate::media_pause::pause_for_take();
         }
@@ -1351,6 +1931,7 @@ mod mac {
                 if session.pending != Some(End::Cancel) {
                     if let Some(capture) = session.capture.as_ref() {
                         capture.recognize();
+                        capture.allow_stream();
                     }
                 }
             }
@@ -1360,6 +1941,9 @@ mod mac {
     }
 
     async fn begin(app: &AppHandle) -> anyhow::Result<(String, PathBuf)> {
+        if !crate::local::recordings_transcribed_elsewhere(app) {
+            prewarm_model(app);
+        }
         crate::local::preflight_new_recording(app).await?;
         let settings = crate::commands::get_recording_settings(app.clone()).unwrap_or_default();
         let mut audio = settings.audio;
@@ -1367,7 +1951,16 @@ mod mac {
         // muddy the words.
         audio.include_mic = true;
         audio.include_system_audio = false;
-        let source = display_under_pointer().map(|id| CaptureSourceDto::Display { id });
+        // It starts on the display under the pointer and moves to the one
+        // the user points at (`capture::display_follow`): the pointer is
+        // often still on the app the paste goes to when the key goes down.
+        let source = Some(CaptureSourceDto::Display {
+            id: display_under_pointer(),
+        });
+        let video = crate::types::VideoOptionsDto {
+            follow_pointer: true,
+            ..Default::default()
+        };
         let recording_id = app
             .state::<RecordingController>()
             .start(
@@ -1375,7 +1968,7 @@ mod mac {
                 String::new(),
                 source,
                 Some(audio),
-                None,
+                Some(video),
                 None,
                 None,
                 RecordingMode::Local,
@@ -1399,15 +1992,20 @@ mod mac {
     /// (`install` calls `recognize`). Returns the language Apple Speech
     /// transcribes in (for the English-only filler pass).
     async fn begin_dictation(app: &AppHandle) -> anyhow::Result<Option<String>> {
+        prewarm_model(app);
         let check_app = app.clone();
         let checks = tauri::async_runtime::spawn(async move {
             crate::local::preflight_new_recording(&check_app).await
         });
         let settings = crate::commands::get_recording_settings(app.clone()).unwrap_or_default();
         let device = settings.audio.mic_device_id;
+        // Clipy cloud streams while the key is held (`cloud_stream`).
+        let stream = crate::cloud_stream::start(app);
+        // The sound-alike word list loads while the user talks, not at the paste.
+        std::thread::spawn(crate::transcription_dictionary::rules::warm_sound_alike);
         let capture_app = app.clone();
         let opened = tauri::async_runtime::spawn_blocking(move || {
-            crate::dictation::start(&capture_app, device)
+            crate::dictation::start(&capture_app, device, stream)
         })
         .await
         .map_err(|e| anyhow::anyhow!("dictation capture task: {e}"))
@@ -1456,37 +2054,12 @@ mod mac {
             .flatten())
     }
 
-    fn display_under_pointer() -> Option<u32> {
-        #[repr(C)]
-        struct CGPoint {
-            x: f64,
-            y: f64,
-        }
-        #[link(name = "CoreGraphics", kind = "framework")]
-        extern "C" {
-            fn CGGetDisplaysWithPoint(
-                point: CGPoint,
-                max_displays: u32,
-                displays: *mut u32,
-                matching: *mut u32,
-            ) -> i32;
-        }
-        let (x, y) = crate::cursor_track::current_cursor_position()?;
-        let mut display = 0u32;
-        let mut count = 0u32;
-        // SAFETY: room for exactly the one display asked for.
-        let err = unsafe {
-            CGGetDisplaysWithPoint(
-                CGPoint {
-                    x: x as f64,
-                    y: y as f64,
-                },
-                1,
-                &mut display,
-                &mut count,
-            )
-        };
-        (err == 0 && count == 1).then_some(display)
+    /// The display under the pointer, else the one with the menu bar.
+    fn display_under_pointer() -> u32 {
+        use crate::capture::macos::{display_at_point, main_display_id};
+        crate::cursor_track::current_cursor_position()
+            .and_then(|(x, y)| display_at_point(f64::from(x), f64::from(y)))
+            .unwrap_or_else(main_display_id)
     }
 
     fn request_end(app: &AppHandle, how: End) {
@@ -1527,7 +2100,7 @@ mod mac {
             Show(String, PathBuf),
             Dictate(crate::dictation::Capture, Option<String>),
         }
-        let (ending, target, released_in, started) = {
+        let (ending, target, released_in, started, end_sound) = {
             let mut guard = SESSION.lock();
             let Some(session) = guard.as_mut() else {
                 return;
@@ -1536,6 +2109,11 @@ mod mac {
                 return;
             }
             session.phase = Phase::Finishing;
+            let end_sound = end_cue(
+                how == End::Stop,
+                how == End::Interrupted,
+                !already_stopped && session.started.elapsed() < MIN_TAKE,
+            );
             let ending = match session.kind {
                 TalkKind::Show => session
                     .recording_id
@@ -1553,6 +2131,7 @@ mod mac {
                     session.target,
                     session.released_in.unwrap_or(frontmost),
                     session.started,
+                    end_sound,
                 ),
                 None => {
                     drop(guard);
@@ -1561,6 +2140,9 @@ mod mac {
                 }
             }
         };
+        if let Some(sound) = end_sound {
+            cue(app, sound);
+        }
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             match ending {
@@ -1649,7 +2231,7 @@ mod mac {
     async fn finish_dictation(
         app: &AppHandle,
         how: End,
-        capture: crate::dictation::Capture,
+        mut capture: crate::dictation::Capture,
         apple_language: Option<String>,
         target: Option<PasteTarget>,
         released_in: Option<PasteTarget>,
@@ -1668,12 +2250,19 @@ mod mac {
         }
         let released = Instant::now();
         crate::dictation::pill::working(app);
+        // Stopping the capture finalizes its stream.
+        let stream = capture.take_stream();
         let pcm = tauri::async_runtime::spawn_blocking(move || capture.stop())
             .await
             .unwrap_or_default();
         crate::media_pause::resume_after_take();
         let audio_ms = pcm.len() as u64 * 1000 / u64::from(crate::dictation::PCM_RATE);
 
+        // A provider with the user's key, which does not stream, sends the
+        // whole dictation now.
+        let cloud = if stream.is_none() { CloudDictation::start(app, &pcm) } else { None };
+        // Kept for the batch request if the stream fails.
+        let batch_pcm = stream.is_some().then(|| pcm.clone());
         let live = tauri::async_runtime::spawn_blocking(crate::local::live_stt::finish_dictation);
         let model = crate::transcription_models::chosen_model(app).filter(|_| !pcm.is_empty());
         let model_run = model.map(|model| {
@@ -1689,8 +2278,35 @@ mod mac {
             segments: result.segments,
             usable: result.usable,
         });
-        let model_heard = match (model, model_run) {
-            (Some(model), Some(run)) => match run.await {
+        // A cloud answer pastes at once; the local model keeps running as the
+        // fallback and its words are used only when the cloud has none.
+        let cloud_heard = match (stream, cloud) {
+            (Some(stream), _) => match stream.heard().await {
+                crate::cloud_stream::Outcome::Heard(heard) => Some(heard),
+                // A slow stream gives way to this Mac's words, when there
+                // are any: a downloaded model, or Apple's live words.
+                crate::cloud_stream::Outcome::Slow
+                    if model.is_some() || live.as_ref().is_some_and(|l| !l.segments.is_empty()) =>
+                {
+                    None
+                }
+                // A failed stream (token refused, no socket), or a slow one
+                // with nothing local to paste, goes to the batch request
+                // with the audio in hand.
+                crate::cloud_stream::Outcome::Slow | crate::cloud_stream::Outcome::Failed => match batch_pcm.as_deref() {
+                    Some(pcm) => match CloudDictation::start(app, pcm) {
+                        Some(cloud) => cloud.heard().await,
+                        None => None,
+                    },
+                    None => None,
+                },
+            },
+            (None, Some(cloud)) => cloud.heard().await,
+            (None, None) => None,
+        };
+        let model_heard = match (cloud_heard, model, model_run) {
+            (Some(heard), _, _) => heard,
+            (None, Some(model), Some(run)) => match run.await {
                 Ok((Ok(transcript), took)) => {
                     tracing::info!(
                         model = model.as_str(),
@@ -1729,6 +2345,14 @@ mod mac {
         crate::transcription_dictionary::correct_saved_segments(&mut segments);
         let words = crate::local::segments_words(&segments);
         let outcome = crate::dictation::outcome(words, picked.failed);
+        // The chosen dictation style (Formal, Casual...) rewrites the words
+        // through Clipy; Default and any failure keep them as heard.
+        let outcome = match outcome {
+            Outcome::Paste(words) => {
+                Outcome::Paste(crate::dictation_style::apply(app, words, picked.language.as_deref()).await)
+            }
+            other => other,
+        };
         // Counts and milliseconds only, never words.
         tracing::info!(
             source = picked.source,
@@ -1806,8 +2430,12 @@ mod mac {
 /// is the microphone only, transcribed by the downloaded model after the
 /// release; there is no live recognizer, so the account check simply runs
 /// while the microphone listens and must pass before the paste.
-#[cfg(target_os = "windows")]
+/// Windows' talk, also Linux's: only the key reading (`down`) and the
+/// display list differ.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 mod win {
+    #[cfg(target_os = "linux")]
+    use super::x11_keys::down;
     use super::*;
     use crate::clipboard_history::PasteTarget;
     use crate::recording::RecordingController;
@@ -1815,6 +2443,7 @@ mod win {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
     use tauri::Manager;
+    #[cfg(target_os = "windows")]
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
     const POLL: Duration = Duration::from_millis(15);
@@ -1851,6 +2480,10 @@ mod win {
         released_in: Option<Option<PasteTarget>>,
         started: Instant,
         pending: Option<End>,
+        /// Esc is Clipy's while the take lives: the app in front never sees
+        /// it (`esc_swallow.rs`). Removed with the session, after the paste
+        /// or the discard, whichever way the take ends.
+        esc: crate::esc_swallow::EscSwallow,
     }
 
     static SESSION: parking_lot::Mutex<Option<Session>> = parking_lot::Mutex::new(None);
@@ -1861,6 +2494,12 @@ mod win {
 
     fn session_kind() -> Option<TalkKind> {
         SESSION.lock().as_ref().map(|s| s.kind)
+    }
+
+    /// Esc as the take's filter saw it: a press it swallowed may not show in
+    /// the polled key state.
+    fn swallowed_escape() -> bool {
+        SESSION.lock().as_ref().is_some_and(|s| s.esc.escape())
     }
 
     fn session_phase() -> Option<Phase> {
@@ -1888,6 +2527,7 @@ mod win {
 
     /// Whether a key is down now. The high bit of `GetAsyncKeyState` is the
     /// key's physical state, whichever app has focus.
+    #[cfg(target_os = "windows")]
     fn down(code: u16) -> bool {
         // SAFETY: reads the asynchronous key state only.
         unsafe { (GetAsyncKeyState(i32::from(code)) as u16) & 0x8000 != 0 }
@@ -1898,6 +2538,8 @@ mod win {
 
     /// Waits for one key to be pressed and released on its own, and returns
     /// it. `Ok(None)`: Esc, a cancel, or nothing within 15 seconds.
+    // `vk::KEYS.any` walks a fresh copy of the range each time, as meant.
+    #[allow(const_item_mutation)]
     pub(super) fn capture_key() -> Result<Option<TalkKey>, String> {
         CAPTURE_CANCEL.store(false, Ordering::SeqCst);
         CAPTURING.store(true, Ordering::SeqCst);
@@ -1929,9 +2571,7 @@ mod win {
                     }
                     None => {
                         if let Some(pressed) = seen {
-                            return pressed
-                                .map(Some)
-                                .map_err(|()| crate::i18n::t("errors.talkKeyUnsupportedWindows"));
+                            return pressed.map(Some).map_err(|()| unsupported_key_message());
                         }
                     }
                 }
@@ -1987,7 +2627,10 @@ mod win {
                 reconcile(&app, &mut trackers[i]);
                 let in_take = session_kind() == Some(kind);
                 let now_ms = clock.elapsed().as_millis() as u64;
-                match trackers[i].update(win_read_keys(keys[i], in_take, down), now_ms) {
+                let mut read = win_read_keys(keys[i], in_take, down);
+                // A swallowed Esc never reaches `GetAsyncKeyState`.
+                read.escape |= in_take && swallowed_escape();
+                match trackers[i].update(read, now_ms) {
                     Some(TalkAction::Start(mode)) => {
                         if try_begin(&app, kind) {
                             tracing::info!(?mode, ?kind, "talk take starting");
@@ -2052,12 +2695,13 @@ mod win {
     }
 
     fn try_begin(app: &AppHandle, kind: TalkKind) -> bool {
-        // Windows has no built-in engine for dictation: without a downloaded
-        // model there is nothing to turn the audio into words. Show does not
-        // need one (Clipy transcribes the take when no model is chosen).
-        let model = crate::transcription_models::chosen_model(app);
-        if kind == TalkKind::Dictate && model.is_none() {
-            notify(app, &crate::i18n::t("notifications.dictateNeedsModelWindows"));
+        // Windows and Linux have no built-in engine for dictation: without a
+        // downloaded model only a ready cloud choice (Clipy signed in, or a
+        // key; a key only on Linux) can turn the audio into words. Show does not need one (Clipy transcribes the
+        // take when no model is chosen).
+        let model = dictate_model(app);
+        if kind == TalkKind::Dictate && model.is_none() && !crate::local::cloud_dictation_ready(app) {
+            notify(app, &needs_model_message());
             return false;
         }
         {
@@ -2065,9 +2709,18 @@ mod win {
             if guard.is_some() {
                 return false;
             }
-            if app.state::<RecordingController>().dto().phase != RecordingPhase::Idle {
+            let recording = app.state::<RecordingController>();
+            if recording.dto().phase != RecordingPhase::Idle {
                 return false;
             }
+            // An update install holds this gate from its busy check through
+            // the relaunch. Holding it while the session is claimed means
+            // either the install sees this take, or this take sees the
+            // install and does not begin. Never wait: this runs on the key
+            // watcher.
+            let Ok(_restart_gate) = recording.start_restart_gate().try_lock() else {
+                return false;
+            };
             // A Ctrl dictate key would otherwise paint Flare.
             crate::commands::FLARE_SUPPRESSED.store(kind == TalkKind::Dictate, Ordering::SeqCst);
             *guard = Some(Session {
@@ -2082,8 +2735,12 @@ mod win {
                 released_in: None,
                 started: Instant::now(),
                 pending: None,
+                esc: crate::esc_swallow::EscSwallow::start("talk take"),
             });
         }
+        // Before the microphone opens: answers the key press at once and
+        // keeps the chime out of the take.
+        cue(app, crate::sound_cue::Cue::Start);
         if kind == TalkKind::Dictate {
             crate::dictation::pill::show(app);
         }
@@ -2102,6 +2759,14 @@ mod win {
                                 session.recording_id = Some(id);
                                 session.dir = Some(dir);
                                 session.started = Instant::now();
+                            }
+                            // The account check passed: the Clipy cloud
+                            // stream may send what it holds, unless Esc
+                            // already threw the dictation away.
+                            if session.pending != Some(End::Cancel) {
+                                if let Some(capture) = session.capture.as_ref() {
+                                    capture.allow_stream();
+                                }
                             }
                             session.phase = Phase::Recording;
                             session.pending.take()
@@ -2131,6 +2796,9 @@ mod win {
     /// A Local take of the display under the pointer, the saved mic forced
     /// on and system audio off (it would muddy the words), no countdown.
     async fn begin_show(app: &AppHandle) -> anyhow::Result<(String, PathBuf)> {
+        if !crate::local::recordings_transcribed_elsewhere(app) {
+            prewarm_model(app);
+        }
         crate::local::preflight_new_recording(app).await?;
         let settings = crate::commands::get_recording_settings(app.clone()).unwrap_or_default();
         let mut audio = settings.audio;
@@ -2168,7 +2836,14 @@ mod win {
     /// on no listed display is an error: recording another display instead
     /// would be a silent wrong capture.
     async fn display_under_pointer() -> anyhow::Result<u32> {
+        #[cfg(target_os = "windows")]
         let sources = crate::capture::windows::ScreenCapturer::list_sources().await?;
+        // RandR monitor ids, the ones the X11 recorder resolves; root-window
+        // pixels, as is the pointer.
+        #[cfg(target_os = "linux")]
+        let sources = tauri::async_runtime::spawn_blocking(crate::linux_x11::list_sources)
+            .await
+            .map_err(|e| anyhow::anyhow!("display list task: {e}"))??;
         let displays: Vec<(u32, f64, f64, u32, u32)> = sources
             .displays
             .iter()
@@ -2184,16 +2859,34 @@ mod win {
     /// so no words are lost to it. The capture goes into the session as
     /// soon as it opens, so a release or Esc during the check stops the
     /// microphone at once.
+    ///
+    /// With "Transcribe with" set to Clipy cloud the audio also streams to
+    /// it while the key is held (`cloud_stream`), once the check passes.
+    /// The model on this PC is then only the fallback: nothing transcribes
+    /// during the hold, and a low-end PC (`transcription_models::pc`) does
+    /// not even load it unless the stream fails.
     async fn begin_dictation(app: &AppHandle) -> anyhow::Result<()> {
+        let stream = crate::cloud_stream::start(app);
+        let streaming = stream.is_some();
+        if !streaming || !crate::transcription_models::pc::low_end() {
+            prewarm_model(app);
+        }
         let check_app = app.clone();
         let checks = tauri::async_runtime::spawn(async move {
             crate::local::preflight_new_recording(&check_app).await
         });
         let settings = crate::commands::get_recording_settings(app.clone()).unwrap_or_default();
         let device = settings.audio.mic_device_id;
+        let model = SESSION.lock().as_ref().and_then(|session| session.model);
         let capture_app = app.clone();
         let capture = tauri::async_runtime::spawn_blocking(move || {
-            crate::dictation::start(&capture_app, device)
+            let words = crate::transcription_dictionary::saved_prompt_words();
+            let ahead = model.filter(|_| !streaming).and_then(|model| {
+                crate::dictation::ahead::Ahead::start(model, words)
+                    .map_err(|error| tracing::warn!("dictation transcriber did not start: {error}"))
+                    .ok()
+            });
+            crate::dictation::start(&capture_app, device, ahead, stream)
         })
         .await
         .map_err(|e| anyhow::anyhow!("dictation capture task: {e}"))??;
@@ -2260,7 +2953,7 @@ mod win {
             Show(String, PathBuf),
             Dictate(crate::dictation::Capture),
         }
-        let (ending, model, target, released_in, started) = {
+        let (ending, model, target, released_in, started, end_sound) = {
             let mut guard = SESSION.lock();
             let Some(session) = guard.as_mut() else {
                 return;
@@ -2269,6 +2962,11 @@ mod win {
                 return;
             }
             session.phase = Phase::Finishing;
+            let end_sound = end_cue(
+                how == End::Stop,
+                how == End::Interrupted,
+                !already_stopped && session.started.elapsed() < MIN_TAKE,
+            );
             let ending = match session.kind {
                 TalkKind::Show => session
                     .recording_id
@@ -2284,6 +2982,7 @@ mod win {
                     session.target,
                     session.released_in.unwrap_or(frontmost),
                     session.started,
+                    end_sound,
                 ),
                 None => {
                     drop(guard);
@@ -2292,6 +2991,9 @@ mod win {
                 }
             }
         };
+        if let Some(sound) = end_sound {
+            cue(app, sound);
+        }
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             match ending {
@@ -2354,13 +3056,36 @@ mod win {
             Words::NotReady => None,
         };
         if let Some(text) = compose_paste(TalkKind::Show, words.as_deref(), &arec_of(dir)) {
-            crate::paste_fallback::deliver(app, TalkKind::Show, &text, target, released_in).await;
+            deliver(app, TalkKind::Show, &text, target, released_in).await;
         }
     }
 
-    /// From the release to the paste: stop the microphone, transcribe the
-    /// audio in memory with the downloaded model, clean the words and paste
-    /// them. Nothing touches disk.
+    /// Transcribes a dictation's audio with the model on this PC, using the
+    /// pieces `ahead` already transcribed during the hold when it ran.
+    fn spawn_local(
+        model: crate::transcription_models::ChosenModel,
+        pcm: Vec<f32>,
+        ahead: Option<crate::dictation::ahead::Ahead>,
+    ) -> tauri::async_runtime::JoinHandle<(Result<clipy_local_stt::Transcript, String>, Duration)> {
+        tauri::async_runtime::spawn_blocking(move || {
+            let started = Instant::now();
+            let whole = |pcm: &[f32]| {
+                let words = crate::transcription_dictionary::saved_prompt_words();
+                crate::transcription_models::transcribe(model, pcm, &AtomicBool::new(false), &words)
+            };
+            let result = crate::dictation::ahead::finish_or_transcribe(
+                ahead.filter(|ahead| ahead.model() == model),
+                &pcm,
+                whole,
+            );
+            (result, started.elapsed())
+        })
+    }
+
+    /// From the release to the paste: stop the microphone, take the Clipy
+    /// cloud stream's words, or transcribe the audio in memory with the
+    /// downloaded model, clean the words and paste them. Nothing touches
+    /// disk.
     async fn finish_dictation(
         app: &AppHandle,
         how: End,
@@ -2382,26 +3107,61 @@ mod win {
         }
         let released = Instant::now();
         crate::dictation::pill::working(app);
-        let pcm = tauri::async_runtime::spawn_blocking(move || capture.stop())
-            .await
-            .unwrap_or_default();
+        // Stopping the capture finalizes its stream.
+        let mut capture = capture;
+        let stream = capture.take_stream();
+        let crate::dictation::Heard { pcm, ahead } =
+            tauri::async_runtime::spawn_blocking(move || capture.stop())
+                .await
+                .unwrap_or_default();
         let audio_ms = pcm.len() as u64 * 1000 / u64::from(crate::dictation::PCM_RATE);
+        // A provider with the user's key, which does not stream, sends the
+        // whole dictation now.
+        let cloud = if stream.is_none() { CloudDictation::start(app, &pcm) } else { None };
         // The model chosen when the key went down, if it is still installed.
         let model = model
             .filter(|_| !pcm.is_empty())
-            .filter(|chosen| crate::transcription_models::chosen_model(app) == Some(*chosen));
-        let heard = match model {
-            None => ModelHeard::NotChosen,
-            Some(model) => {
-                let run = tauri::async_runtime::spawn_blocking(move || {
-                    let words = crate::transcription_dictionary::saved_prompt_words();
-                    let never = AtomicBool::new(false);
-                    let started = Instant::now();
-                    let result = crate::transcription_models::transcribe(model, &pcm, &never, &words);
-                    (result, started.elapsed())
-                })
-                .await;
-                match run {
+            .filter(|chosen| dictate_model(app) == Some(*chosen));
+        // Without a stream the local model starts now, alongside a batch
+        // request, so either can be used without waiting for the other.
+        // With one it runs only if the stream has no words: it would cost
+        // seconds of the user's CPU for words the stream already has.
+        let mut local_run = if stream.is_none() {
+            model.map(|model| (model, spawn_local(model, pcm.clone(), ahead)))
+        } else {
+            None
+        };
+        // A cloud answer pastes at once; the local words are the fallback.
+        let cloud_heard = match (stream, cloud) {
+            (Some(stream), _) => match stream.heard().await {
+                crate::cloud_stream::Outcome::Heard(heard) => Some(heard),
+                // A slow stream gives way to this PC's model.
+                crate::cloud_stream::Outcome::Slow if model.is_some() => None,
+                // A failed stream (token refused, no socket), or a slow one
+                // with no model on this PC, goes to the batch request with
+                // the audio in hand. After a failure the model starts now,
+                // beside it, as it does without a stream.
+                outcome @ (crate::cloud_stream::Outcome::Slow | crate::cloud_stream::Outcome::Failed) => {
+                    if matches!(outcome, crate::cloud_stream::Outcome::Failed) {
+                        local_run = model.map(|model| (model, spawn_local(model, pcm.clone(), None)));
+                    }
+                    match CloudDictation::start(app, &pcm) {
+                        Some(cloud) => cloud.heard().await,
+                        None => None,
+                    }
+                }
+            },
+            (None, Some(cloud)) => cloud.heard().await,
+            (None, None) => None,
+        };
+        if cloud_heard.is_none() && local_run.is_none() {
+            local_run = model.map(|model| (model, spawn_local(model, pcm.clone(), None)));
+        }
+        let heard = match (cloud_heard, local_run) {
+            (Some(heard), _) => heard,
+            (None, None) => ModelHeard::NotChosen,
+            (None, Some((model, run))) => {
+                match run.await {
                     Ok((Ok(transcript), took)) => {
                         tracing::info!(
                             model = model.as_str(),
@@ -2436,6 +3196,14 @@ mod win {
         crate::transcription_dictionary::correct_saved_segments(&mut segments);
         let words = crate::local::segments_words(&segments);
         let outcome = crate::dictation::outcome(words, picked.failed);
+        // The chosen dictation style (Formal, Casual...) rewrites the words
+        // through Clipy; Default and any failure keep them as heard.
+        let outcome = match outcome {
+            Outcome::Paste(words) => {
+                Outcome::Paste(crate::dictation_style::apply(app, words, picked.language.as_deref()).await)
+            }
+            other => other,
+        };
         // Counts and milliseconds only, never words.
         tracing::info!(
             source = picked.source,
@@ -2449,8 +3217,7 @@ mod win {
         match outcome {
             Outcome::Paste(words) => {
                 if let Some(text) = compose_paste(TalkKind::Dictate, Some(words.as_str()), Path::new("")) {
-                    crate::paste_fallback::deliver(app, TalkKind::Dictate, &text, target, released_in)
-                        .await;
+                    deliver(app, TalkKind::Dictate, &text, target, released_in).await;
                     tracing::info!(
                         release_to_paste_ms = released.elapsed().as_millis() as u64,
                         "dictation pasted"
@@ -2829,8 +3596,10 @@ mod tests {
             resolve_keys_from(None, None, MAC_DEFAULT_KEYS),
             (TalkKey::Option, TalkKey::Control)
         );
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         assert_eq!(resolve_keys(None, None), (TalkKey::Option, TalkKey::Control));
+        #[cfg(target_os = "linux")]
+        assert_eq!(resolve_keys(None, None), LINUX_DEFAULT_KEYS);
         // Someone who made Control their show key keeps it; dictation steps aside.
         assert_eq!(
             resolve_keys(Some(TalkKey::Control), None),
@@ -2848,6 +3617,30 @@ mod tests {
             resolve_keys(Some(TalkKey::RightOption), Some(TalkKey::Fn)),
             (TalkKey::RightOption, TalkKey::Fn)
         );
+    }
+
+    #[test]
+    fn linux_reads_no_keys_until_the_user_picks_one() {
+        assert_eq!(linux_keys(None, None), (TalkKey::Off, TalkKey::Off));
+        assert_eq!(
+            linux_keys(Some(TalkKey::RightShift), None),
+            (TalkKey::RightShift, TalkKey::Off)
+        );
+        assert_eq!(
+            linux_keys(Some(TalkKey::RightShift), Some(TalkKey::RightControl)),
+            LINUX_DEFAULT_KEYS
+        );
+        // Mac keys copied over from another computer read as Off, not as
+        // a key nobody chose here.
+        assert_eq!(
+            linux_keys(Some(TalkKey::Option), Some(TalkKey::Fn)),
+            (TalkKey::Off, TalkKey::Off)
+        );
+        assert_eq!(
+            linux_keys(Some(TalkKey::Function(8)), Some(TalkKey::Function(8))),
+            (TalkKey::Function(8), TalkKey::Off)
+        );
+        assert_eq!(LINUX_DEFAULT_KEYS, (TalkKey::RightShift, TalkKey::RightControl));
     }
 
     #[test]
@@ -2878,6 +3671,71 @@ mod tests {
         for stage in ["selecting", "extracting", "ready"] {
             assert_eq!(words_settled(stage), Some(true));
         }
+    }
+
+    fn write_take(dir: &Path, stage: &str, words: Option<&str>) {
+        let status = serde_json::json!({
+            "id": "take", "stage": stage, "message": "", "directory": dir, "arec_path": null
+        });
+        std::fs::write(dir.join("status.json"), status.to_string()).unwrap();
+        if let Some(words) = words {
+            let transcript = serde_json::json!({
+                "segments": [{"start_ms": 0, "end_ms": 900, "text": words}],
+                "gaps": [], "through_ms": 900
+            });
+            std::fs::write(dir.join("transcript.json"), transcript.to_string()).unwrap();
+        }
+    }
+
+    fn write_live_words(dir: &Path, words: &str) {
+        let segments = serde_json::json!([{"start_ms": 0, "end_ms": 900, "text": words}]);
+        std::fs::write(dir.join("talk-live-words.json"), segments.to_string()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn show_paste_takes_settled_words_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        write_take(dir.path(), "selecting", Some("final words"));
+        let started = std::time::Instant::now();
+        let words = wait_for_words(dir.path(), WORDS_WAIT).await;
+        assert_eq!(words, Words::Done(Some("final words".into())));
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn show_paste_does_not_wait_for_a_slow_model_when_live_words_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        // Live words saved, a downloaded model still re-transcribing; a
+        // partial transcript.json from the file path is never pasted.
+        write_take(dir.path(), "transcribing", Some("partial words"));
+        write_live_words(dir.path(), "live words");
+        let started = std::time::Instant::now();
+        let words = wait_for_words(dir.path(), WORDS_WAIT).await;
+        assert_eq!(words, Words::Done(Some("live words".into())));
+        let took = started.elapsed();
+        assert!(took >= FINAL_WORDS_WAIT && took < FINAL_WORDS_WAIT + Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn show_paste_never_pastes_a_partial_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        write_take(dir.path(), "transcribing", Some("partial words"));
+        let wait = FINAL_WORDS_WAIT + Duration::from_millis(300);
+        assert_eq!(wait_for_words(dir.path(), wait).await, Words::NotReady);
+    }
+
+    #[tokio::test]
+    async fn show_paste_keeps_saved_words_when_processing_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        write_take(dir.path(), "failed", Some("partial words"));
+        write_live_words(dir.path(), "live words");
+        assert_eq!(
+            wait_for_words(dir.path(), WORDS_WAIT).await,
+            Words::Done(Some("live words".into()))
+        );
+        let empty = tempfile::tempdir().unwrap();
+        write_take(empty.path(), "failed", Some("partial words"));
+        assert_eq!(wait_for_words(empty.path(), WORDS_WAIT).await, Words::NotReady);
     }
 
     #[test]
@@ -3018,6 +3876,15 @@ mod tests {
     #[test]
     fn option_is_the_default_talk_key() {
         assert_eq!(TalkKey::default(), TalkKey::Option);
+    }
+
+    #[test]
+    fn a_kept_take_pops_a_thrown_away_one_cancels_and_an_interrupted_one_is_silent() {
+        use crate::sound_cue::Cue;
+        assert_eq!(end_cue(true, false, false), Some(Cue::Stop));
+        assert_eq!(end_cue(true, false, true), Some(Cue::Cancel), "too short to keep");
+        assert_eq!(end_cue(false, false, false), Some(Cue::Cancel), "Esc");
+        assert_eq!(end_cue(false, true, false), None, "a recording took over");
     }
 
     #[test]

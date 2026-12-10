@@ -35,11 +35,21 @@ describe("groupTranscriptLines", () => {
   it.each([
     ["Latin", "a".repeat(88), "b", " b"],
     ["CJK", "漢".repeat(44), "字", "字"],
-  ])("wraps %s text only when the joined width exceeds 90", (_script, prefix, word, suffix) => {
-    const next = segment(200, 300, word);
-    expect(groupTranscriptLines([segment(0, 100, prefix), segment(100, 200, word), next]))
-      .toEqual([segment(0, 200, prefix + suffix), next]);
-  });
+    ["Korean", "안".repeat(43), "안", " 안"],
+    ["Thai", "ก".repeat(89), "ก", "ก"],
+  ])(
+    "wraps %s text only when the joined width exceeds 90",
+    (_script, prefix, word, suffix) => {
+      const next = segment(200, 300, word);
+      expect(
+        groupTranscriptLines([
+          segment(0, 100, prefix),
+          segment(100, 200, word),
+          next,
+        ]),
+      ).toEqual([segment(0, 200, prefix + suffix), next]);
+    },
+  );
 
   it("joins mixed-script seams and retains spaces between Korean words", () => {
     const words = ["Open", "設定", "panel", "메뉴", "열기"].map((text, i) => segment(i * 100, (i + 1) * 100, text));
@@ -49,5 +59,21 @@ describe("groupTranscriptLines", () => {
   it("omits empty lines and keeps a token with a reversed end at its start", () => {
     expect(groupTranscriptLines([segment(10, 20, " ")])).toEqual([]);
     expect(groupTranscriptLines([segment(500, 490, " Hi ")])).toEqual([segment(500, 500, "Hi")]);
+  });
+
+  it.each([
+    "ठीक है\u0964",
+    "नमस्ते\u0965",
+    "كيف حالك\u061F",
+    "ٹھیک ہے\u06D4",
+    "Ավարտ\u0589",
+    "ተፈጸመ\u1362",
+    "እንዴት\u1367",
+    "ပြီးပြီ\u104B",
+    "ចប់\u17D4",
+  ])("breaks viewer lines after non-Latin sentence ending %s", (text) => {
+    expect(
+      groupTranscriptLines([segment(0, 100, text), segment(120, 250, "Next")]),
+    ).toEqual([segment(0, 100, text), segment(120, 250, "Next")]);
   });
 });

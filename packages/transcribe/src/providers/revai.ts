@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { throwIfAborted } from "../audio.js";
 import { groupWordsForLanguage, toTimeline, type TimedWord } from "../chunking.js";
 import type { HostedProviderConfig } from "../types.js";
-import { languageCode, type AudioInput, type EngineOutput } from "./common.js";
+import { languageCode, speakerField, type AudioInput, type EngineOutput } from "./common.js";
 import { joinUrl, ProviderError, requestJson, sleep, tryPollJson } from "./http.js";
 
 export const REVAI_BASE_URL = "https://api.rev.ai";
@@ -56,6 +56,7 @@ const Transcript = z
       .array(
         z
           .object({
+            speaker: z.union([z.string(), z.number()]).nullish(),
             elements: z.array(TranscriptElement).optional(),
           })
           .passthrough(),
@@ -70,36 +71,81 @@ export interface RevAILimits {
   timeoutMs?: number;
 }
 
-function extractWords(monologues: z.infer<typeof Transcript>["monologues"]): TimedWord[] {
+/** Opening brackets, quotes, Spanish inverted marks and currency symbols that belong on the word after them. */
+const TRAILING_OPEN_PUNCT = /([\p{Ps}\p{Pi}¿¡\p{Sc}]+)$/u;
+
+/**
+ * Split the punctuation between two elements into the part that closes the
+ * element before it and the part that opens the element after it. After a
+ * space everything opens the next word; without one only a run of opening
+ * marks does. Whitespace is dropped: the closing part is glued to the word
+ * before, so punctuation never becomes a word of its own.
+ */
+function splitPunctuation(pending: string): { closing: string; opening: string } {
+  const lastSpace = pending.search(/\s\S*$/);
+  if (lastSpace >= 0) {
+    return { closing: pending.slice(0, lastSpace).replace(/\s+/g, ""), opening: pending.slice(lastSpace + 1) };
+  }
+  const open = TRAILING_OPEN_PUNCT.exec(pending);
+  return open ? { closing: pending.slice(0, open.index), opening: open[1] } : { closing: pending, opening: "" };
+}
+
+function extractWords(monologues: z.infer<typeof Transcript>["monologues"], diarize = false): TimedWord[] {
   const words: TimedWord[] = [];
   for (const monologue of monologues ?? []) {
+    const speaker = speakerField(monologue.speaker, diarize);
+    // The word the pending punctuation follows, if the element before it was a word.
+    let afterWord: TimedWord | undefined;
+    let pending = "";
+    let seenElement = false;
     for (const el of monologue.elements ?? []) {
-      if (el.type === "text") {
-        if (
-          typeof el.value === "string" &&
-          el.value.trim() !== "" &&
-          typeof el.ts === "number" &&
-          Number.isFinite(el.ts) &&
-          typeof el.end_ts === "number" &&
-          Number.isFinite(el.end_ts)
-        ) {
-          const start = Math.max(0, el.ts);
-          words.push({ start, end: Math.max(el.end_ts, start), text: el.value });
-        }
-      } else if (el.type === "punct" && typeof el.value === "string") {
-        const punct = el.value.trim();
-        if (punct && words.length > 0) {
-          words[words.length - 1].text += punct;
-        }
+      if (el.type === "punct") {
+        if (typeof el.value === "string") pending += el.value;
+        continue;
       }
+      if (
+        el.type === "text" &&
+        typeof el.value === "string" &&
+        el.value.trim() !== "" &&
+        typeof el.ts === "number" &&
+        Number.isFinite(el.ts) &&
+        typeof el.end_ts === "number" &&
+        Number.isFinite(el.end_ts)
+      ) {
+        let prefix = "";
+        if (afterWord) {
+          const { closing, opening } = splitPunctuation(pending);
+          afterWord.text += closing;
+          prefix = opening;
+        } else if (!seenElement) {
+          // Punctuation before the monologue's first word opens it.
+          prefix = pending.replace(/\s+/g, "");
+        } else {
+          // After an unknown element its closing punctuation goes with it.
+          prefix = splitPunctuation(pending).opening;
+        }
+        const start = Math.max(0, el.ts);
+        const word: TimedWord = { start, end: Math.max(el.end_ts, start), text: prefix + el.value, ...speaker };
+        words.push(word);
+        afterWord = word;
+        seenElement = true;
+        pending = "";
+        continue;
+      }
+      // An unknown element (or a word without timing) is dropped with the punctuation that opens it.
+      if (afterWord && pending) afterWord.text += splitPunctuation(pending).closing;
+      pending = "";
+      afterWord = undefined;
+      seenElement = true;
     }
+    if (afterWord && pending) afterWord.text += pending.replace(/\s+/g, "");
   }
   return words;
 }
 
 export async function transcribeRevAI(
   input: AudioInput,
-  config: HostedProviderConfig,
+  config: HostedProviderConfig & { diarize?: boolean },
   limits: RevAILimits = {},
 ): Promise<EngineOutput> {
   const provider = "revai";
@@ -172,7 +218,8 @@ export async function transcribeRevAI(
   );
   if (!transcript.success) throw new ProviderError(provider, 200, "unexpected answer shape");
 
-  const words = extractWords(transcript.data.monologues);
+  // Rev.ai diarizes by default; retain its labels only when requested.
+  const words = extractWords(transcript.data.monologues, config.diarize);
   input.onProgress?.(1);
   return {
     segments: toTimeline(groupWordsForLanguage(words, config.language || job.language), input.info.durationSec),

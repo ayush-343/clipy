@@ -5,7 +5,7 @@
 use std::io::{self, Read};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::blocking::{Client, RequestBuilder, Response};
 
@@ -83,13 +83,183 @@ pub(crate) fn request_json(
     request_json_capped(provider, req, cancel, MAX_RESPONSE_BYTES)
 }
 
+/// Longest wait a `Retry-After` can ask for (`MAX_RETRY_WAIT_MS` in http.ts).
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(30);
+
+/// `request_json` for a request `build` makes, sent once more when the
+/// provider answers 429 or 503: after its `Retry-After` (seconds or an HTTP
+/// date, capped at 30 s; 1 s when absent or unreadable). A second 429 or 503,
+/// and every other status, is the error as before. `build` makes the whole
+/// request again, body included, because an upload streamed from a reader
+/// cannot be sent twice. A cancel ends the wait.
+pub(crate) fn request_json_retrying(
+    provider: &str,
+    cancel: &CancelToken,
+    build: impl FnMut() -> Result<RequestBuilder>,
+) -> Result<serde_json::Value> {
+    let res = send_retrying(provider, cancel, build)?;
+    read_json(provider, res, cancel, MAX_RESPONSE_BYTES)
+}
+
+/// `request_json_retrying` for Clipy's hosted transcription. Clipy's error
+/// answers are `{err_code, err_msg}` written by Clipy for the user (sign in,
+/// rate limits, monthly minutes), never transcript text, so the message is
+/// read and shown. Anything else about the answer stays unread.
+pub(crate) fn request_json_retrying_clipy(
+    cancel: &CancelToken,
+    build: impl FnMut() -> Result<RequestBuilder>,
+) -> Result<serde_json::Value> {
+    const PROVIDER: &str = "Clipy";
+    let res = send_retrying(PROVIDER, cancel, build)?;
+    let status = res.status().as_u16();
+    if res.status().is_success() {
+        return read_json(PROVIDER, res, cancel, MAX_RESPONSE_BYTES);
+    }
+    let message = clipy_error_message(res);
+    cancel.check()?;
+    Err(ProviderError::new(
+        PROVIDER,
+        None,
+        Some(&clipy_error_detail(status, message.as_deref())),
+    )
+    .into())
+}
+
+/// Clipy's `err_msg` from an error answer: at most 4 KB read, one line, at
+/// most 300 characters.
+fn clipy_error_message(res: Response) -> Option<String> {
+    let mut body = Vec::new();
+    res.take(4 * 1024).read_to_end(&mut body).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&body).ok()?;
+    let message = value["err_msg"].as_str()?;
+    let message = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    let message: String = message.chars().take(300).collect();
+    (!message.is_empty()).then_some(message)
+}
+
+/// What a Clipy error answer tells the user.
+pub(crate) fn clipy_error_detail(status: u16, message: Option<&str>) -> String {
+    match (status, message) {
+        // Clipy's own 401 text is written for API callers.
+        (401, _) => "your Clipy sign-in has expired. Sign in to Clipy again".to_string(),
+        (_, Some(message)) => message.trim_end_matches('.').to_string(),
+        (429, None) => "too many requests, try again in a few minutes".to_string(),
+        (status, None) => format!("Clipy answered HTTP {status}"),
+    }
+}
+
+/// Send `build`'s request, once more after a 429 or 503 (see `request_json_retrying`).
+fn send_retrying(
+    provider: &str,
+    cancel: &CancelToken,
+    mut build: impl FnMut() -> Result<RequestBuilder>,
+) -> Result<Response> {
+    let mut res = send_cancellable(provider, build()?, cancel)?;
+    if matches!(res.status().as_u16(), 429 | 503) {
+        let wait = retry_after(
+            res.headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            SystemTime::now(),
+        );
+        drop(res);
+        sleep(wait, cancel)?;
+        res = send_cancellable(provider, build()?, cancel)?;
+    }
+    Ok(res)
+}
+
+/// How long a `Retry-After` header asks to wait (`retryAfterMs` in http.ts).
+pub(crate) fn retry_after(header: Option<&str>, now: SystemTime) -> Duration {
+    let value = header.unwrap_or("").trim();
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        return value
+            .parse::<u64>()
+            .map_or(MAX_RETRY_WAIT, Duration::from_secs)
+            .min(MAX_RETRY_WAIT);
+    }
+    if let Some(at) = http_date(value) {
+        return at
+            .duration_since(now)
+            .unwrap_or(Duration::ZERO)
+            .min(MAX_RETRY_WAIT);
+    }
+    Duration::from_secs(1)
+}
+
+/// An IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`), the form HTTP servers send.
+fn http_date(value: &str) -> Option<SystemTime> {
+    const WEEKDAYS: [&str; 7] = ["Sun,", "Mon,", "Tue,", "Wed,", "Thu,", "Fri,", "Sat,"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let parts: Vec<&str> = value.split_ascii_whitespace().collect();
+    let [weekday, day, month, year_str, time, "GMT"] = parts[..] else {
+        return None;
+    };
+    if !WEEKDAYS.contains(&weekday)
+        || year_str.len() != 4
+        || !year_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let day: u64 = day.parse().ok()?;
+    let month = MONTHS.iter().position(|m| *m == month)? as u64 + 1;
+    let year: u64 = year_str.parse().ok()?;
+    let max_day = match month {
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    let mut hms = time.split(':').map(|p| p.parse::<u64>().ok());
+    let (h, m, s) = (hms.next()??, hms.next()??, hms.next()??);
+    if hms.next().is_some()
+        || !(1..=max_day).contains(&day)
+        || !(1970..=9999).contains(&year)
+        || h > 23
+        || m > 59
+        || s > 60
+    {
+        return None;
+    }
+    // Days since 1970-01-01 (days_from_civil, H. Hinnant).
+    let (y, mp) = if month <= 2 {
+        (year - 1, month + 9)
+    } else {
+        (year, month - 3)
+    };
+    let yoe = y % 400;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + day - 1;
+    let days = (y / 400) * 146_097 + doe - 719_468;
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(h * 3_600 + m * 60 + s)?;
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs))
+}
+
 pub(crate) fn request_json_capped(
     provider: &str,
     req: RequestBuilder,
     cancel: &CancelToken,
     max_bytes: u64,
 ) -> Result<serde_json::Value> {
-    let mut res = send_cancellable(provider, req, cancel)?;
+    let res = send_cancellable(provider, req, cancel)?;
+    read_json(provider, res, cancel, max_bytes)
+}
+
+/// Turn a non-2xx answer into a ProviderError and read the body as JSON.
+fn read_json(
+    provider: &str,
+    mut res: Response,
+    cancel: &CancelToken,
+    max_bytes: u64,
+) -> Result<serde_json::Value> {
     let status = res.status();
     if !status.is_success() {
         return Err(ProviderError::new(provider, Some(status.as_u16()), None).into());

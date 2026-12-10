@@ -1,7 +1,7 @@
 {
   "name": "clipy-desktop",
   "private": true,
-  "version": "1.1.95",
+  "version": "1.1.102",
   "type": "module",
   "scripts": {
     "dev": "vite --mode oss",
@@ -12,7 +12,7 @@
     "test": "vitest run",
     "test:rust": "bash scripts/test-rust.sh",
     "tauri:build": "pnpm run setup:native-deps && node scripts/tauri-local.mjs build",
-    "tauri:icon": "tauri icon src-tauri/app-icon.svg",
+    "tauri:icon": "tauri icon src-tauri/app-icon.svg && tauri icon src-tauri/app-icon.svg --png 16,24,48,256 --output src-tauri/icons/hicolor",
     "setup:native-deps": "node scripts/setup-native-deps.mjs"
   },
   "dependencies": {
@@ -38,11 +38,12 @@
     "@vitejs/plugin-react": "5.2.0",
     "autoprefixer": "10.5.4",
     "esbuild": "0.28.2",
+    "jsdom": "29.1.1",
     "postcss": "8.5.26",
     "tailwindcss": "3.4.19",
     "typescript": "5.6.3",
     "vite": "7.3.6",
-    "vitest": "^4.1.4"
+    "vitest": "4.1.10"
   },
   "packageManager": "pnpm@10.34.5",
   "license": "Apache-2.0"

@@ -109,6 +109,17 @@ describe("presets", () => {
     expect(presetProvider("custom", undefined, "m", "http://box:8080/v1")).toEqual({ baseUrl: "http://box:8080/v1", model: "m" });
   });
 
+  it("ignores inherited Object.prototype properties in presetProvider", () => {
+    for (const preset of ["constructor", "toString", "__proto__"]) {
+      expect(errorOf(() => presetProvider(preset as ModelPreset, "k", "m", "https://example.com/v1")).message).toMatch(
+        new RegExp(`Unknown model provider "${preset}"`),
+      );
+      expect(errorOf(() => presetProvider(preset as ModelPreset)).message).toMatch(
+        new RegExp(`Unknown model provider "${preset}"`),
+      );
+    }
+  });
+
   it("reports a missing Ollama model from the file with the file's path", () => {
     writeConfig({ model: { preset: "ollama" } });
     const error = errorOf(() => loadConfig(env));
@@ -222,6 +233,22 @@ describe("env vars override the file", () => {
 });
 
 describe("transcription presets", () => {
+  it.each(["openai", "groq", "deepgram", "assemblyai", "elevenlabs", "gemini", "revai"] as const)(
+    "gets the key for a saved %s provider from the environment without saving it",
+    (kind) => {
+      saveConfig({ transcription: { kind, model: "configured-model" } }, env);
+      const override = { ...env, CLIPY_TRANSCRIBE_API_KEY: "fixture-env-key" };
+      expect(loadConfig(override).transcription).toMatchObject({
+        kind: kind === "openai" || kind === "groq" ? "openai-compatible" : kind,
+        model: "configured-model",
+        apiKey: "fixture-env-key",
+      });
+      expect(explainConfig(override).transcription.apiKey).toBe("env:CLIPY_TRANSCRIBE_API_KEY");
+      expect(JSON.parse(readFileSync(file, "utf8")).transcription).toEqual({ kind, model: "configured-model" });
+      expect(errorOf(() => loadConfig(env)).message).toMatch(/needs an API key.*CLIPY_TRANSCRIBE_API_KEY/);
+    },
+  );
+
   it("maps OpenAI and Groq to their OpenAI-compatible endpoints", () => {
     const empty = { CLIPY_LOCAL_CONFIG: join(dir, "absent.json") };
     expect(loadConfig({ ...empty, CLIPY_TRANSCRIBE: "openai", CLIPY_TRANSCRIBE_API_KEY: "sk" }).transcription).toEqual({
@@ -363,6 +390,22 @@ describe("transcription presets", () => {
     saveConfig({ transcription: { kind: "local", model: "multilingual" } }, env);
     expect(loadConfig(env).transcription).toEqual({ kind: "local", model: "multilingual" });
     expect(errorOf(() => loadConfig({ ...env, CLIPY_TRANSCRIBE_MODEL: "huge" })).message).toMatch(/english-fast, multilingual/);
+  });
+
+  it("loads a Speechmatics key and model from the environment or a saved setting", () => {
+    const transcription = { kind: "speechmatics", apiKey: "sm-test", model: "enhanced" } as const;
+    expect(
+      loadConfig({ ...env, CLIPY_TRANSCRIBE: "speechmatics", CLIPY_TRANSCRIBE_API_KEY: "sm-test", CLIPY_TRANSCRIBE_MODEL: "enhanced" }).transcription,
+    ).toEqual(transcription);
+    saveConfig({ transcription }, env);
+    expect(loadConfig(env).transcription).toEqual(transcription);
+  });
+
+  it("requires a Speechmatics key and does not reuse another provider's", () => {
+    saveConfig({ transcription: { kind: "revai", apiKey: "rev-key", model: "machine" } }, env);
+    const settings = { ...env, CLIPY_TRANSCRIBE: "speechmatics" };
+    expect(errorOf(() => loadConfig(settings)).message).toMatch(/speechmatics needs an API key.*CLIPY_TRANSCRIBE_API_KEY/);
+    expect(loadConfig({ ...settings, CLIPY_TRANSCRIBE_API_KEY: "sm-test" }).transcription).toEqual({ kind: "speechmatics", apiKey: "sm-test" });
   });
 
   it("accepts revai in config.json", () => {
@@ -547,6 +590,7 @@ describe("transcription.language", () => {
     { kind: "elevenlabs", apiKey: "k" },
     { kind: "gemini", apiKey: "k" },
     { kind: "revai", apiKey: "k" },
+    { kind: "speechmatics", apiKey: "k" },
   ];
 
   it.each(engines)("round-trips a language for $kind and lets the environment override it", (engine) => {
@@ -568,6 +612,12 @@ describe("transcription.language", () => {
     expect(loadConfig(moved).transcription)
       .toEqual({ kind: "openai-compatible", model: "m", baseUrl: "http://localhost/v1", apiKey: "", language: "jv" });
     expect(loadConfig({ ...env, CLIPY_TRANSCRIBE: "none" }).transcription).toStrictEqual({ kind: "none" });
+  });
+
+  it("honors an explicit opt-out even when the shell has a language override", () => {
+    const override = { ...env, CLIPY_TRANSCRIBE: "none", CLIPY_TRANSCRIBE_LANGUAGE: "en-US" };
+    expect(loadConfig(override).transcription).toEqual({ kind: "none" });
+    expect(explainConfig(override).transcription.language).toBeNull();
   });
 
   it.each(["zz", "en-US", "eng", "auto", "jw"])("rejects %s from either source and names the setting", (language) => {
@@ -674,6 +724,16 @@ describe("a malformed file", () => {
     expect(error.message).not.toContain("deepgram");
   });
 
+  it.each([
+    ["LF", "\n"],
+    ["CRLF", "\r\n"],
+    ["CR", "\r"],
+  ])("locates JSON errors with %s line endings", (_name, eol) => {
+    writeConfig(["{", '  "model": ,', "}"].join(eol));
+    const error = errorOf(() => loadConfig(env));
+    expect(error.message).toMatch(/not valid JSON at line 2, column 12\.$/);
+  });
+
   it("names the bad field", () => {
     writeConfig({ model: { preset: "anthropic", apiKey: "sk-secret-123" } });
     const error = errorOf(() => loadConfig(env));
@@ -760,6 +820,32 @@ describe("UTF-8 BOM config files", () => {
     expect(error.message).toContain(
       "not valid JSON at line 1, column 15",
     );
+  });
+});
+
+describe("UTF-16 config files", () => {
+  /** How Windows PowerShell 5.1 saves `'{...}' > config.json`: UTF-16 LE with a byte order mark. */
+  function writeUtf16(text: string) {
+    writeConfig("");
+    writeFileSync(file, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, "utf16le")]));
+  }
+
+  it("loads a config file saved as UTF-16 LE", () => {
+    writeUtf16('{"transcription":{"kind":"none"}}\r\n');
+
+    expect(loadConfig(env).transcription).toEqual({ kind: "none" });
+  });
+
+  it("rewrites a UTF-16 config as UTF-8 and keeps existing settings", () => {
+    writeUtf16('{"transcription":{"kind":"none"},"futureSetting":{"a":1}}');
+
+    saveConfig({ transcription: { kind: "local", model: "multilingual" } }, env);
+
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+      version: 1,
+      transcription: { kind: "local", model: "multilingual" },
+      futureSetting: { a: 1 },
+    });
   });
 });
 

@@ -4,9 +4,10 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { useLocale, useTranslations } from "use-intl";
 import { ClipyWordmark } from "../components/ClipyWordmark";
 import { MeetingPanel, useMeeting } from "../components/MeetingPanel";
+import { UploadToClipy } from "../components/UploadToClipy";
 import { Icon } from "../components/recorder/ui";
 import { followSystemLook } from "../lib/recorderLook";
-import { isWindows } from "../lib/platform";
+import { byPlatform, deviceName } from "../lib/platform";
 import {
   findTranscriptMatches,
   groupTranscriptLines,
@@ -24,9 +25,13 @@ import {
   readLocalRecording,
   renameLocalRecording,
   revealLocalRecordingFile,
+  saveLocalRecordingVideo,
+  showLocalLibrary,
   updateOpenLocalArec,
   type LocalRecordingDto,
 } from "../lib/bridge";
+import { suggestedName } from "./Library";
+import { useRecordingVideoSrc } from "../lib/recordingVideo";
 
 function clock(ms: number): string {
   const total = Math.max(0, Math.round(ms / 1000));
@@ -96,10 +101,14 @@ export default function Viewer() {
   // doing that appears exactly where the behaviour was just experienced.
   const openedAutomatically = useMemo(() => params.get("auto") === "1", [params]);
   const [recording, setRecording] = useState<LocalRecordingDto | null>(null);
+  const videoSrc = useRecordingVideoSrc(recording?.videoPath);
   const [error, setError] = useState<string | null>(null);
+  const [revealError, setRevealError] = useState<string | null>(null);
+  const [revealing, setRevealing] = useState(false);
   const [position, setPosition] = useState(0);
   const [copied, setCopied] = useState(false);
   const [transcriptCopied, setTranscriptCopied] = useState(false);
+  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "failed">("idle");
   const [searchQuery, setSearchQuery] = useState("");
   const [activeMatchIndex, setActiveMatchIndex] = useState(0);
   const [autoOpen, setAutoOpen] = useState<"on" | "turningOff" | "off" | "dismissed">("on");
@@ -267,6 +276,11 @@ export default function Viewer() {
       const command = resolveViewerShortcut(e, { helpOpen: shortcutsOpen });
       if (!command) return;
 
+      if (command.type === "consume") {
+        e.preventDefault();
+        return;
+      }
+
       if (command.type === "closeHelp") {
         e.preventDefault();
         setShortcutsOpen(false);
@@ -342,12 +356,46 @@ export default function Viewer() {
     window.setTimeout(() => setCopied(false), 1500);
   };
 
+  const revealArec = async () => {
+    if (!recording || revealing) return;
+    setRevealing(true);
+    setRevealError(null);
+    try {
+      await revealLocalRecordingFile(recording.arecPath);
+    } catch (err) {
+      setRevealError(String(err));
+    } finally {
+      setRevealing(false);
+    }
+  };
+
   // One line per transcript line, with its timestamp, as shown in the list.
   const copyTranscript = async () => {
     if (lines.length === 0) return;
     await writeText(lines.map((line) => `[${clock(line.startMs)}] ${line.text}`).join("\n"));
     setTranscriptCopied(true);
     window.setTimeout(() => setTranscriptCopied(false), 1500);
+  };
+
+  // One MP4 with a readable name, wherever the user picks: the way to send
+  // a local recording to someone (Teams, a OneDrive or Dropbox folder).
+  const saveVideo = async () => {
+    if (!recording) return;
+    setSaveState("saving");
+    try {
+      const saved = await saveLocalRecordingVideo(
+        recording.id,
+        suggestedName({ title: recording.title ?? null, updatedAtMs: recording.recordedAtMs || Date.now() }),
+      );
+      setSaveState(saved ? "saved" : "idle");
+      if (saved) {
+        void revealLocalRecordingFile(saved.path).catch(() => {});
+        window.setTimeout(() => setSaveState("idle"), 2500);
+      }
+    } catch {
+      setSaveState("failed");
+      window.setTimeout(() => setSaveState("idle"), 4000);
+    }
   };
 
   const stopOpening = async () => {
@@ -392,7 +440,7 @@ export default function Viewer() {
     return (
       <main className="flex h-screen items-center justify-center bg-surface px-8 text-center text-ink-text">
         <div>
-          <p className="text-[18px] font-semibold">{isWindows ? t("notOnPC") : t("notOnMac")}</p>
+          <p className="text-[18px] font-semibold">{byPlatform({ mac: t("notOnMac"), windows: t("notOnPC"), linux: t("notOnDevice", { device: deviceName }) })}</p>
           <p className="mt-2 text-[14px] text-ink-secondary">{error}</p>
         </div>
       </main>
@@ -488,7 +536,7 @@ export default function Viewer() {
             {clock(recording.durationMs)}
             {hasTitle && dateText ? ` · ${dateText}` : ""}
             {recording.clickCount > 0 ? ` · ${t("clicks", { count: recording.clickCount })}` : ""}
-            {` · ${isWindows ? t("onThisPC") : t("onThisMac")}`}
+            {` · ${byPlatform({ mac: t("onThisMac"), windows: t("onThisPC"), linux: t("onThisDevice", { device: deviceName }) })}`}
           </p>
         </div>
         {recording.stage !== "ready" && (
@@ -496,15 +544,39 @@ export default function Viewer() {
             {recording.stage === "failed" ? t("processingFailed") : t("preparing")}
           </span>
         )}
+        <UploadToClipy
+          id={recording.id}
+          cloud={recording.cloud}
+          uploading={recording.uploading}
+          sealed={recording.sealed}
+          videoBytes={recording.videoBytes}
+        />
         <button type="button" onClick={() => void copyPath()} className="rounded-full bg-row px-4 py-2 text-[13px] font-semibold hover:bg-row-hover">
           {copied ? t("copied") : t("copyArecPath")}
         </button>
         <button
           type="button"
-          onClick={() => void revealLocalRecordingFile(recording.arecPath).catch(() => {})}
-          className="rounded-full bg-row px-4 py-2 text-[13px] font-semibold hover:bg-row-hover"
+          onClick={() => void saveVideo()}
+          disabled={saveState === "saving"}
+          className="rounded-full bg-row px-4 py-2 text-[13px] font-semibold hover:bg-row-hover disabled:opacity-50"
         >
-          {isWindows ? t("showInExplorer") : t("showInFinder")}
+          {saveState === "saving" ? t("saving") : saveState === "saved" ? t("saved") : saveState === "failed" ? t("saveFailed") : t("saveVideo")}
+        </button>
+        <button
+          type="button"
+          onClick={() => void revealArec()}
+          disabled={revealing}
+          aria-describedby={revealError ? "recording-reveal-error" : undefined}
+          className="rounded-full bg-row px-4 py-2 text-[13px] font-semibold hover:bg-row-hover disabled:opacity-50"
+        >
+          {t(byPlatform({ mac: "showInFinder", windows: "showInExplorer", linux: "showInFolder" }))}
+        </button>
+        <button
+          type="button"
+          onClick={() => void showLocalLibrary(recording.id).catch(() => {})}
+          className="rounded-full px-3 py-2 text-[13px] font-semibold text-ink-secondary hover:bg-row hover:text-ink-text"
+        >
+          {t("allRecordings")}
         </button>
         <div ref={shortcutsWrapRef} className="relative">
           <button
@@ -550,6 +622,12 @@ export default function Viewer() {
         </div>
       </header>
 
+      <div id="recording-reveal-error" role="alert">
+        {revealError && (
+          <p className="border-b border-subtle px-6 py-2 text-[13px] text-status-error">{revealError}</p>
+        )}
+      </div>
+
       {openedAutomatically && autoOpen !== "dismissed" && (
         <div className="flex items-center gap-3 border-b border-subtle bg-note px-6 py-2 text-[12px] text-note-ink">
           <p className="min-w-0 flex-1">
@@ -582,7 +660,7 @@ export default function Viewer() {
         <section className="flex min-w-0 flex-1 flex-col bg-[#0a0d16] p-6">
           <video
             ref={videoRef}
-            src={convertFileSrc(recording.videoPath)}
+            src={videoSrc}
             controls
             playsInline
             onTimeUpdate={(e) => setPosition(e.currentTarget.currentTime * 1000)}

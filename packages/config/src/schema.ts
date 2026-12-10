@@ -7,7 +7,7 @@ export const LOCAL_TRANSCRIPTION_MODELS = ["english-fast", "multilingual"] as co
 export type LocalTranscriptionModel = (typeof LOCAL_TRANSCRIPTION_MODELS)[number];
 
 /** Hosted transcription services that take only a key (and optionally a model). */
-export const KEYED_TRANSCRIPTION_KINDS = ["deepgram", "assemblyai", "elevenlabs", "gemini", "revai"] as const;
+export const KEYED_TRANSCRIPTION_KINDS = ["deepgram", "assemblyai", "elevenlabs", "gemini", "revai", "speechmatics"] as const;
 
 /** Every value `transcription.kind` and `CLIPY_TRANSCRIBE` accept. */
 export const TRANSCRIPTION_KINDS = [
@@ -42,9 +42,9 @@ export type StoredTranscription = {
 } & (
   | { kind: "none" }
   | { kind: "local"; model?: LocalTranscriptionModel }
-  | { kind: "openai" | "groq"; apiKey: string; model?: string }
+  | { kind: "openai" | "groq"; apiKey?: string; model?: string }
   | { kind: "openai-compatible"; baseUrl: string; apiKey?: string; model: string }
-  | { kind: (typeof KEYED_TRANSCRIPTION_KINDS)[number]; apiKey: string; model?: string }
+  | { kind: (typeof KEYED_TRANSCRIPTION_KINDS)[number]; apiKey?: string; model?: string }
 );
 
 /**
@@ -118,9 +118,9 @@ const storedModelSchema = z.strictObject({
 const storedTranscriptionSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("none"), language: transcriptionLanguageSchema }),
   z.strictObject({ kind: z.literal("local"), model: z.enum(LOCAL_TRANSCRIPTION_MODELS).optional(), language: transcriptionLanguageSchema }),
-  z.strictObject({ kind: z.enum(["openai", "groq"]), apiKey: nonEmpty, model: nonEmpty.optional(), language: transcriptionLanguageSchema }),
+  z.strictObject({ kind: z.enum(["openai", "groq"]), apiKey: nonEmpty.optional(), model: nonEmpty.optional(), language: transcriptionLanguageSchema }),
   z.strictObject({ kind: z.literal("openai-compatible"), baseUrl: httpUrl, apiKey: nonEmpty.optional(), model: nonEmpty, language: transcriptionLanguageSchema }),
-  z.strictObject({ kind: z.enum(KEYED_TRANSCRIPTION_KINDS), apiKey: nonEmpty, model: nonEmpty.optional(), language: transcriptionLanguageSchema }),
+  z.strictObject({ kind: z.enum(KEYED_TRANSCRIPTION_KINDS), apiKey: nonEmpty.optional(), model: nonEmpty.optional(), language: transcriptionLanguageSchema }),
 ]);
 
 export const storedConfigSchema = z.looseObject({

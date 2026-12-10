@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useState, type ReactNode } from "react";
 import { useTranslations } from "use-intl";
 import {
   cancelTranscriptionModelDownload,
@@ -12,7 +12,11 @@ import {
   type TranscriptionModelDto,
   type TranscriptionSettingsDto,
 } from "../../lib/bridge";
-import { isWindows } from "../../lib/platform";
+import { deviceName, hasAppleSpeech } from "../../lib/platform";
+
+/** Windows and Linux have no Apple Speech: a downloaded model is the engine,
+ *  with one-click Delete and the engine menu (the Windows layout). */
+const pcLayout = !hasAppleSpeech;
 import { InlineSelect, SectionTitle, SettingRow } from "./ui";
 
 const APPLE = "apple";
@@ -29,7 +33,10 @@ function Badge({ children, tone }: { children: ReactNode; tone: "flash" | "ok" }
 }
 
 /**
- * Settings → Transcription.
+ * Settings → Transcription, the models on this computer. They transcribe
+ * everything when "Transcribe with" (`TranscribeWith`) is On this Mac, and
+ * are the fallback when it is the cloud (`cloud`): the model in use is then
+ * marked Fallback rather than In use.
  *
  * Mac: the default model for this Mac on top, marked Recommended (Parakeet
  * English on the Neural Engine on Apple silicon, the Parakeet 110M word-list
@@ -48,18 +55,20 @@ function Badge({ children, tone }: { children: ReactNode; tone: "flash" | "ok" }
  * PC's language (and the model in use when it is another one), each with
  * Download and Delete; nothing downloads by itself there.
  */
-export function TranscriptionSettings({ heading }: { heading?: string } = {}) {
+export function TranscriptionSettings({ heading, cloud = false }: { heading?: string; cloud?: boolean } = {}) {
   const t = useTranslations("desktop.settings.transcription");
   const [settings, setSettings] = useState<TranscriptionSettingsDto | null>(null);
   const [progress, setProgress] = useState<Record<string, number>>({});
-  const [error, setError] = useState<string | null>(null);
+  // `model` puts the message under that model's row; without it the message
+  // shows under the list.
+  const [error, setError] = useState<{ model?: string; message: string } | null>(null);
   const [confirming, setConfirming] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
 
   const refresh = useCallback(() => {
     getTranscriptionSettings()
       .then(setSettings)
-      .catch((err) => setError(String(err)));
+      .catch((err) => setError({ message: String(err) }));
   }, []);
   useEffect(() => {
     refresh();
@@ -91,7 +100,7 @@ export function TranscriptionSettings({ heading }: { heading?: string } = {}) {
     try {
       setSettings(await setTranscriptionEngine(engine));
     } catch (err) {
-      setError(String(err));
+      setError({ message: String(err) });
     }
   }, []);
 
@@ -104,7 +113,7 @@ export function TranscriptionSettings({ heading }: { heading?: string } = {}) {
         await downloadTranscriptionModel(model);
       } catch (err) {
         const message = String(err);
-        if (!message.includes("cancelled")) setError(message);
+        if (!message.includes("cancelled")) setError({ model, message });
       } finally {
         setProgress(({ [model]: _done, ...rest }) => rest);
         refresh();
@@ -115,11 +124,11 @@ export function TranscriptionSettings({ heading }: { heading?: string } = {}) {
 
   const remove = useCallback(async (model: string) => {
     setError(null);
-    if (isWindows) {
+    if (pcLayout) {
       try {
         setSettings(await deleteTranscriptionModel(model));
       } catch (err) {
-        setError(String(err));
+        setError({ model, message: String(err) });
       }
       return;
     }
@@ -127,7 +136,7 @@ export function TranscriptionSettings({ heading }: { heading?: string } = {}) {
     try {
       setSettings(await removeTranscriptionModel(model));
     } catch (err) {
-      setError(String(err));
+      setError({ model, message: String(err) });
     } finally {
       setBusy(null);
       setConfirming(null);
@@ -137,7 +146,7 @@ export function TranscriptionSettings({ heading }: { heading?: string } = {}) {
   if (!settings?.supported) return null;
   const installed = settings.models.filter((model) => model.installed);
   const engines = [
-    { value: APPLE, label: isWindows ? t("engine.builtInWindows") : t("engine.apple") },
+    { value: APPLE, label: pcLayout ? t("engine.builtInWindows") : t("engine.apple") },
     ...installed.map((model) => ({ value: model.id, label: model.label })),
   ];
   const recommended = settings.models.filter((model) => model.recommended);
@@ -162,7 +171,7 @@ export function TranscriptionSettings({ heading }: { heading?: string } = {}) {
         ? t("model.needsDictionary", { size: megabytes(extra) })
         : model.installed
           ? t("model.installed", {
-              size: megabytes(isWindows ? model.sizeBytes : (model.diskBytes ?? model.sizeBytes)),
+              size: megabytes(pcLayout ? model.sizeBytes : (model.diskBytes ?? model.sizeBytes)),
             })
           : t("model.size", { size: megabytes(model.sizeBytes) });
     // Windows keeps one-click Delete and the engine menu, and shows each
@@ -181,7 +190,7 @@ export function TranscriptionSettings({ heading }: { heading?: string } = {}) {
           {t("model.download")}
         </button>
       );
-    } else if (isWindows) {
+    } else if (pcLayout) {
       // One click deletes; the engine menu above chooses.
       trailing = (
         <button type="button" onClick={() => void remove(model.id)} className={LINK}>
@@ -227,18 +236,22 @@ export function TranscriptionSettings({ heading }: { heading?: string } = {}) {
       );
     }
     return (
-      <SettingRow
-        key={model.id}
-        title={title(
-          model.label,
-          <>
-            {model.recommended && <Badge tone="flash">{t("recommended")}</Badge>}
-            {active && !isWindows && <Badge tone="ok">{t("inUse")}</Badge>}
-          </>,
+      <Fragment key={model.id}>
+        <SettingRow
+          title={title(
+            model.label,
+            <>
+              {model.recommended && <Badge tone="flash">{t("recommended")}</Badge>}
+              {active && !pcLayout && <Badge tone="ok">{cloud ? t("fallback") : t("inUse")}</Badge>}
+            </>,
+          )}
+          subtitle={subtitle}
+          trailing={trailing}
+        />
+        {error?.model === model.id && (
+          <p className="px-5 pb-2 text-[12px] text-flash-600">{error.message}</p>
         )}
-        subtitle={subtitle}
-        trailing={trailing}
-      />
+      </Fragment>
     );
   };
 
@@ -246,7 +259,7 @@ export function TranscriptionSettings({ heading }: { heading?: string } = {}) {
   const appleRow = (
     <SettingRow
       key={APPLE}
-      title={title(t("engine.apple"), appleActive && <Badge tone="ok">{t("inUse")}</Badge>)}
+      title={title(t("engine.apple"), appleActive && <Badge tone="ok">{cloud ? t("fallback") : t("inUse")}</Badge>)}
       subtitle={t("apple.subtitle")}
       trailing={
         appleActive ? null : (
@@ -262,13 +275,13 @@ export function TranscriptionSettings({ heading }: { heading?: string } = {}) {
     <>
       <SectionTitle>{heading ?? t("title")}</SectionTitle>
       <p className="px-5 pb-1 text-[12px] leading-snug text-ink-secondary">
-        {isWindows ? t("introWindows") : t("intro")}
+        {cloud && !pcLayout ? t("introCloud") : pcLayout ? t("introWindows", { device: deviceName }) : t("intro")}
       </p>
       <SettingRow
-        title={t("engine.title")}
+        title={t("engine.title", { device: deviceName })}
         subtitle={
           settings.engine === APPLE
-            ? isWindows
+            ? pcLayout
               ? t("engine.builtInWindowsHint")
               : t("engine.appleHint")
             : t("engine.modelHint")
@@ -276,13 +289,13 @@ export function TranscriptionSettings({ heading }: { heading?: string } = {}) {
         trailing={
           <InlineSelect<string>
             value={settings.engine}
-            ariaLabel={t("engine.title")}
+            ariaLabel={t("engine.title", { device: deviceName })}
             items={engines}
             onChange={(engine) => void choose(engine)}
           />
         }
       />
-      {isWindows ? (
+      {pcLayout ? (
         settings.models.map(modelRow)
       ) : (
         <>
@@ -298,7 +311,9 @@ export function TranscriptionSettings({ heading }: { heading?: string } = {}) {
           )}
         </>
       )}
-      {error && <p className="px-5 pt-2 text-[12px] text-flash-600">{error}</p>}
+      {error && !error.model && (
+        <p className="px-5 pt-2 text-[12px] text-flash-600">{error.message}</p>
+      )}
     </>
   );
 }

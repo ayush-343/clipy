@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use super::http::{client, request_json_capped};
+use super::http::{client, request_json_capped, retry_after};
 use super::*;
 use crate::error::SttError;
 use crate::test_server::{Reply, TestServer};
@@ -141,6 +141,42 @@ fn three_pieces(
     (result, server.requests().len())
 }
 
+/// The three pieces of `three_pieces`, each answered with the language
+/// Whisper names in `languages` (`None` leaves the field out).
+fn language_of_three_pieces(languages: [Option<&'static str>; 3]) -> Option<String> {
+    let sent = AtomicUsize::new(0);
+    let server = TestServer::start(move |_| {
+        let mut answer = json!({ "segments": [{ "start": 0.5, "end": 1.5, "text": "piece" }] });
+        if let Some(language) = languages[sent.fetch_add(1, Ordering::SeqCst)] {
+            answer["language"] = json!(language);
+        }
+        Reply::json(200, answer)
+    });
+    let pcm = audio(25.0, &[(9.0, 10.5), (19.0, 20.5)]);
+    let cancel = CancelToken::new();
+    let input = AudioInput::new(&pcm, &cancel);
+    let max = 44 + 32_000 * 12;
+    let t = openai::transcribe(&input, &server.base(), KEY, "m", Some(max)).unwrap();
+    assert_eq!(server.requests().len(), 3);
+    t.language
+}
+
+#[test]
+fn the_language_is_the_one_most_pieces_were_heard_in() {
+    // Whisper mishears a short first piece; the other two are English.
+    assert_eq!(
+        language_of_three_pieces([Some("welsh"), Some("english"), Some("english")]).as_deref(),
+        Some("en")
+    );
+    // A tie goes to the language heard first, and a piece with no language
+    // does not count.
+    assert_eq!(
+        language_of_three_pieces([None, Some("english"), Some("welsh")]).as_deref(),
+        Some("en")
+    );
+    assert_eq!(language_of_three_pieces([None, None, None]), None);
+}
+
 #[test]
 fn a_failed_piece_becomes_a_gap_and_the_rest_are_kept() {
     let (result, requests) = three_pieces(|n| if n == 2 { 500 } else { 200 }, &CancelToken::new());
@@ -193,14 +229,126 @@ fn a_400_ends_the_run_only_before_any_piece_has_worked() {
 
 #[test]
 fn every_piece_failing_rejects_with_the_first_error() {
-    let (result, requests) = three_pieces(|n| if n == 1 { 503 } else { 500 }, &CancelToken::new());
+    // 502, not 503: a 503 is sent again once (see request_json_retrying).
+    let (result, requests) = three_pieces(|n| if n == 1 { 502 } else { 500 }, &CancelToken::new());
     let e = result.unwrap_err();
     assert_eq!(
         e.to_string(),
-        "openai-compatible transcription failed (HTTP 503)"
+        "openai-compatible transcription failed (HTTP 502)"
     );
     assert_no_secret(&e);
     assert_eq!(requests, 3);
+}
+
+fn openai_with(server: &TestServer, secs: f64) -> Result<Transcript, SttError> {
+    transcribe_with_provider(
+        &audio(secs, &[]),
+        &ProviderConfig::OpenAiCompatible {
+            base_url: server.base(),
+            api_key: KEY.into(),
+            model: "whisper-1".into(),
+        },
+        &CancelToken::new(),
+    )
+}
+
+#[test]
+fn a_rate_limited_request_is_sent_once_more_after_retry_after() {
+    let n = Arc::new(AtomicUsize::new(0));
+    let c = n.clone();
+    let server = TestServer::start(move |_| {
+        if c.fetch_add(1, Ordering::SeqCst) == 0 {
+            Reply::json(429, json!({ "error": "BODY" })).with_header("retry-after", "0")
+        } else {
+            Reply::json(200, json!({ "text": "after the wait" }))
+        }
+    });
+    let t = openai_with(&server, 2.0).unwrap();
+    assert_eq!(t.segments[0].text, "after the wait");
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 2);
+    // The second request carries the whole upload again, not an emptied stream.
+    assert_eq!(reqs[0].body.len(), reqs[1].body.len());
+    assert!(reqs[1].body.len() > 2 * 16_000);
+}
+
+#[test]
+fn a_streamed_upload_is_sent_again_after_a_503() {
+    let n = Arc::new(AtomicUsize::new(0));
+    let c = n.clone();
+    let server = TestServer::start(move |_| {
+        if c.fetch_add(1, Ordering::SeqCst) == 0 {
+            Reply::json(503, json!({})).with_header("retry-after", "0")
+        } else {
+            Reply::json(
+                200,
+                json!({ "results": { "utterances": [{ "start": 0.1, "end": 0.9, "transcript": "Back." }] } }),
+            )
+        }
+    });
+    let t = transcribe_with_provider(
+        &audio(1.0, &[]),
+        &ProviderConfig::Deepgram {
+            api_key: KEY.into(),
+            model: None,
+            base_url: Some(server.base()),
+        },
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(t.segments[0].text, "Back.");
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].body, reqs[1].body);
+}
+
+#[test]
+fn retry_after_reads_seconds_and_http_dates_capped_at_30_s() {
+    use std::time::UNIX_EPOCH;
+    // Sun, 06 Nov 1994 08:49:37 GMT
+    let now = UNIX_EPOCH + Duration::from_secs(784_111_777);
+    let secs = |h: Option<&str>| retry_after(h, now).as_secs_f64();
+    assert_eq!(secs(Some("2")), 2.0);
+    assert_eq!(secs(Some(" 0 ")), 0.0);
+    assert_eq!(secs(Some("120")), 30.0);
+    assert_eq!(secs(Some("99999999999999999999999")), 30.0);
+    assert_eq!(secs(Some("Sun, 06 Nov 1994 08:49:47 GMT")), 10.0);
+    assert_eq!(secs(Some("Mon, 07 Nov 1994 08:49:37 GMT")), 30.0);
+    assert_eq!(secs(Some("Sun, 06 Nov 1994 08:49:00 GMT")), 0.0);
+    assert_eq!(secs(Some("Tue, 29 Feb 2028 00:00:00 GMT")), 30.0);
+    assert_eq!(secs(Some("Fri, 31 Dec 9999 23:59:59 GMT")), 30.0);
+    // Anything else waits 1 s.
+    for h in [
+        None,
+        Some(""),
+        Some("-1"),
+        Some("1.5"),
+        Some("soon"),
+        Some("Sun, 06 Nov 1994 08:49:47"),
+        Some("foo, 06 Nov 1994 08:49:47 GMT"),
+        Some("Sat, 29 Feb 2025 00:00:00 GMT"),
+        Some("Sun, 31 Apr 2026 00:00:00 GMT"),
+        Some("Sun, 06 Nov 99999 08:49:47 GMT"),
+        Some("Sun, 06 Nov 300000000000 08:49:47 GMT"),
+        Some("Sun, 06 Nov 999999999999 08:49:47 GMT"),
+    ] {
+        assert_eq!(secs(h), 1.0, "{h:?}");
+    }
+}
+
+#[test]
+fn a_second_rate_limit_is_the_error_and_other_statuses_are_not_retried() {
+    let server = TestServer::start(|_| Reply::json(429, json!({})).with_header("retry-after", "0"));
+    let e = openai_with(&server, 2.0).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "openai-compatible transcription failed (HTTP 429): rate limited, try again later"
+    );
+    assert_eq!(server.requests().len(), 2);
+
+    let server = TestServer::start(|_| Reply::json(500, json!({})).with_header("retry-after", "0"));
+    openai_with(&server, 2.0).unwrap_err();
+    assert_eq!(server.requests().len(), 1);
 }
 
 #[test]
@@ -245,6 +393,80 @@ fn plain_text_answer_becomes_one_segment() {
             text: "just text".into()
         }]
     );
+}
+
+/// An HTTP 200 that carries no transcript at all: a gateway's error object, or
+/// nothing. It must fail, not pass as a recording with no speech.
+fn no_transcript_answers() -> Vec<serde_json::Value> {
+    vec![
+        json!({}),
+        json!({ "error": { "message": "BODY upstream unavailable" } }),
+        json!({ "language": "english", "segments": null }),
+    ]
+}
+
+#[test]
+fn openai_compatible_rejects_a_200_with_no_text_or_segments() {
+    for answer in no_transcript_answers() {
+        let server = TestServer::start(move |_| Reply::json(200, answer.clone()));
+        let pcm = audio(4.0, &[]);
+        let e = transcribe_with_provider(
+            &pcm,
+            &ProviderConfig::OpenAiCompatible {
+                base_url: server.base(),
+                api_key: KEY.into(),
+                model: "whisper-1".into(),
+            },
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "openai-compatible transcription failed (HTTP 200): unexpected answer shape"
+        );
+        assert_no_secret(&e);
+    }
+}
+
+#[test]
+fn elevenlabs_rejects_a_200_with_no_text_or_words() {
+    for answer in no_transcript_answers() {
+        let server = TestServer::start(move |_| Reply::json(200, answer.clone()));
+        let pcm = audio(4.0, &[]);
+        let e = transcribe_with_provider(
+            &pcm,
+            &ProviderConfig::ElevenLabs {
+                api_key: KEY.into(),
+                model: None,
+                base_url: Some(server.base()),
+            },
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "elevenlabs transcription failed (HTTP 200): unexpected answer shape"
+        );
+        assert_no_secret(&e);
+    }
+}
+
+#[test]
+fn an_empty_transcript_is_still_an_answer() {
+    // Silence really is answered with empty text: that is not an error.
+    let server = TestServer::start(|_| Reply::json(200, json!({ "text": "" })));
+    let pcm = audio(4.0, &[]);
+    let t = transcribe_with_provider(
+        &pcm,
+        &ProviderConfig::OpenAiCompatible {
+            base_url: server.base(),
+            api_key: KEY.into(),
+            model: "whisper-1".into(),
+        },
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert!(t.segments.is_empty());
 }
 
 #[test]
@@ -523,19 +745,134 @@ fn assemblyai_reports_a_failed_job() {
     assert_no_secret(&e);
 }
 
+/// A server whose status polls answer `replies` in turn (a number is that HTTP
+/// status, "completed" the finished job), counting the polls.
+fn assemblyai_poll_server(replies: Vec<serde_json::Value>) -> (TestServer, Arc<AtomicUsize>) {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let p = polls.clone();
+    let server = TestServer::start(move |r| match (r.method.as_str(), r.url.as_str()) {
+        ("POST", "/v2/upload") => Reply::json(200, json!({ "upload_url": "u" })),
+        ("POST", "/v2/transcript") => Reply::json(200, json!({ "id": "j", "status": "queued" })),
+        _ => {
+            let n = p.fetch_add(1, Ordering::SeqCst);
+            let reply = replies.get(n).or(replies.last()).cloned().unwrap();
+            match reply {
+                serde_json::Value::Number(status) => {
+                    Reply::json(status.as_u64().unwrap() as u16, json!({ "error": "BODY" }))
+                }
+                serde_json::Value::String(s) if s == "completed" => Reply::json(
+                    200,
+                    json!({ "id": "j", "status": "completed",
+                    "utterances": [{ "text": "Recovered.", "start": 0, "end": 800 }] }),
+                ),
+                _ => Reply::json(200, json!({ "id": "j", "status": "processing" })),
+            }
+        }
+    });
+    (server, polls)
+}
+
+fn assemblyai_poll(server: &TestServer) -> Result<Transcript, SttError> {
+    let pcm = audio(1.0, &[]);
+    let cancel = CancelToken::new();
+    let input = AudioInput::new(&pcm, &cancel);
+    let limits = assemblyai::Limits {
+        poll_interval: Duration::from_millis(5),
+        timeout: Duration::from_secs(10),
+    };
+    assemblyai::transcribe(&input, KEY, None, Some(&server.base()), &limits)
+}
+
+#[test]
+fn assemblyai_survives_transient_poll_errors_and_resets_the_streak_after_a_good_poll() {
+    // An hour-long job is polled hundreds of times; one 502 must not lose it.
+    let replies = vec![
+        json!(503),
+        json!(429),
+        json!("processing"),
+        json!(502),
+        json!(502),
+        json!(502),
+        json!(502),
+        json!("completed"),
+    ];
+    let count = replies.len();
+    let (server, polls) = assemblyai_poll_server(replies);
+    let t = assemblyai_poll(&server).unwrap();
+    assert_eq!(
+        t.segments,
+        vec![Segment {
+            start_ms: 0,
+            end_ms: 800,
+            text: "Recovered.".into()
+        }]
+    );
+    assert_eq!(polls.load(Ordering::SeqCst), count);
+}
+
+#[test]
+fn assemblyai_fails_at_once_on_a_non_transient_poll_error() {
+    let (server, polls) = assemblyai_poll_server(vec![json!(401)]);
+    let e = assemblyai_poll(&server).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "assemblyai transcription failed (HTTP 401): check the API key"
+    );
+    assert_no_secret(&e);
+    assert_eq!(polls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn assemblyai_fails_once_transient_poll_errors_in_a_row_reach_the_limit() {
+    let (server, polls) = assemblyai_poll_server(vec![json!(500)]);
+    let e = assemblyai_poll(&server).unwrap_err();
+    assert_eq!(e.to_string(), "assemblyai transcription failed (HTTP 500)");
+    assert_no_secret(&e);
+    assert_eq!(polls.load(Ordering::SeqCst), 5);
+}
+
+#[test]
+fn assemblyai_keeps_the_text_of_a_job_with_no_word_timestamps() {
+    // A completed job can carry its transcript with no usable words: the text
+    // must not be dropped (packages/transcribe keeps it, #934).
+    for words in [json!(null), json!([])] {
+        let label = words.to_string();
+        let server = TestServer::start(move |r| match (r.method.as_str(), r.url.as_str()) {
+            ("POST", "/v2/upload") => Reply::json(200, json!({ "upload_url": "u" })),
+            _ => Reply::json(
+                200,
+                json!({ "id": "j", "status": "completed", "language_code": "en",
+                "text": "  Words without timestamps.  ", "words": words.clone(), "utterances": null }),
+            ),
+        });
+        let t = assemblyai_poll(&server).unwrap();
+        assert_eq!(
+            t.segments,
+            vec![Segment {
+                start_ms: 0,
+                end_ms: 1000,
+                text: "Words without timestamps.".into()
+            }],
+            "words: {label}"
+        );
+    }
+}
+
 #[test]
 fn assemblyai_gives_up_at_the_deadline_while_polling_or_waiting() {
     // A short poll interval leaves a pending poll at the deadline; a long one
     // puts the deadline before the next poll, which is then never sent.
     for (poll_ms, polls) in [(10, 1), (5_000, 0)] {
-        // Every status poll takes 2 s to answer: a slow or stalled server.
+        // Every status poll takes 10 s to answer: a slow or stalled server.
+        // Nothing waits for the answer, so the long stall costs the suite no
+        // time and lets the limit below leave room for a busy CI runner.
         let server = TestServer::start(|r| match (r.method.as_str(), r.url.as_str()) {
             ("POST", "/v2/upload") => Reply::json(200, json!({ "upload_url": "u" })),
             ("POST", "/v2/transcript") => {
                 Reply::json(200, json!({ "id": "j", "status": "queued" }))
             }
             _ => {
-                std::thread::sleep(Duration::from_secs(2));
+                std::thread::sleep(Duration::from_secs(10));
                 Reply::json(200, json!({ "id": "j", "status": "processing" }))
             }
         });
@@ -550,8 +887,10 @@ fn assemblyai_gives_up_at_the_deadline_while_polling_or_waiting() {
         let e =
             assemblyai::transcribe(&input, KEY, None, Some(&server.base()), &limits).unwrap_err();
         let took = started.elapsed();
+        // The clock also covers the upload and the submission before the
+        // deadline starts; 3 s still proves the stalled poll was cut off.
         assert!(
-            took < Duration::from_secs(1),
+            took < Duration::from_secs(3),
             "a 300 ms deadline took {took:?}"
         );
         assert_eq!(
@@ -664,6 +1003,53 @@ fn gemini_sends_inline_audio_and_validates_the_answer() {
     );
 }
 
+const GEMINI_ANSWER: &str =
+    r#"{"language":"en","segments":[{"start":0.2,"end":1.5,"text":"Hello world."}]}"#;
+
+fn gemini_with_parts(parts: serde_json::Value) -> Result<Transcript, SttError> {
+    let server = TestServer::start(move |_| {
+        Reply::json(
+            200,
+            json!({ "candidates": [{ "content": { "parts": parts.clone() } }] }),
+        )
+    });
+    let pcm = audio(3.0, &[]);
+    let cancel = CancelToken::new();
+    let input = AudioInput::new(&pcm, &cancel);
+    gemini::transcribe(&input, KEY, None, Some(&server.base()), None)
+}
+
+#[test]
+fn gemini_ignores_thought_parts_around_the_answer() {
+    for parts in [
+        json!([{ "text": "Listening carefully before transcribing...", "thought": true }, { "text": GEMINI_ANSWER }]),
+        json!([{ "text": GEMINI_ANSWER }, { "text": "That should do it.", "thought": true }]),
+        json!([{ "text": "Checking the timing.", "thought": true }, { "text": GEMINI_ANSWER, "thought": false }]),
+    ] {
+        let t = gemini_with_parts(parts).unwrap();
+        assert_eq!(t.segments.len(), 1);
+        assert_eq!(t.segments[0].text, "Hello world.");
+        assert_eq!(t.language.as_deref(), Some("en"));
+    }
+}
+
+#[test]
+fn gemini_never_reads_a_thought_part_as_the_transcript() {
+    let decoy = r#"{"segments":[{"start":0,"end":1,"text":"from the reasoning"}]}"#;
+    let t = gemini_with_parts(json!([
+        { "text": decoy, "thought": true },
+        { "text": GEMINI_ANSWER }
+    ]))
+    .unwrap();
+    assert_eq!(t.segments[0].text, "Hello world.");
+
+    let e = gemini_with_parts(json!([{ "text": decoy, "thought": true }])).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "gemini transcription failed (HTTP 200): the answer had no transcript"
+    );
+}
+
 #[test]
 fn gemini_keeps_the_other_pieces_when_one_answer_is_unusable() {
     let sent = AtomicUsize::new(0);
@@ -754,4 +1140,127 @@ fn cancel_while_waiting_for_a_slow_provider_returns_at_once() {
     .unwrap_err();
     assert!(matches!(e, SttError::Cancelled));
     assert!(started.elapsed() < Duration::from_millis(1500));
+}
+
+#[test]
+fn clipy_posts_wav_with_the_clipy_token_and_reads_the_deepgram_answer() {
+    let server = TestServer::start(|_| {
+        Reply::json(
+            200,
+            json!({ "results": {
+                "channels": [{ "detected_language": "en" }],
+                "utterances": [{ "start": 0.2, "end": 1.4, "transcript": "Hello from Clipy." }]
+            }}),
+        )
+    });
+    let config = ProviderConfig::Clipy {
+        token: KEY.into(),
+        base_url: format!("{}/", server.base()),
+        keyterms: vec![],
+    };
+    let t = transcribe_with_provider(&audio(2.0, &[]), &config, &CancelToken::new()).unwrap();
+    assert_eq!(t.segments[0].text, "Hello from Clipy.");
+    assert_eq!(t.engine, "Clipy:deepgram");
+    assert_eq!(t.language.as_deref(), Some("en"));
+    let r = &server.requests()[0];
+    // Clipy chooses the model, so none is sent.
+    assert!(
+        r.url.starts_with("/api/stt/v1/listen?smart_format=true&punctuate=true&utterances=true&detect_language=true"),
+        "{}",
+        r.url
+    );
+    assert_eq!(
+        r.header("authorization"),
+        Some(format!("Bearer {KEY}").as_str())
+    );
+    assert_eq!(r.header("content-type"), Some("audio/wav"));
+    assert_eq!(&r.body[..4], b"RIFF");
+    assert!(!format!("{config:?}").contains(KEY));
+}
+
+#[test]
+fn clipy_sends_dictionary_words_as_keyterms() {
+    let server = TestServer::start(|_| {
+        Reply::json(
+            200,
+            json!({ "results": {
+                "channels": [{ "detected_language": "en" }],
+                "utterances": [{ "start": 0.2, "end": 1.4, "transcript": "Ask Sawyer." }]
+            }}),
+        )
+    });
+    let mut words: Vec<String> = vec![
+        " Sawyer ".into(),
+        "sawyer".into(),
+        "".into(),
+        "x".repeat(101),
+    ];
+    words.extend((0..60).map(|i| format!("term{i}")));
+    let config = ProviderConfig::Clipy {
+        token: KEY.into(),
+        base_url: server.base(),
+        keyterms: words,
+    };
+    transcribe_with_provider(&audio(2.0, &[]), &config, &CancelToken::new()).unwrap();
+    let url = &server.requests()[0].url;
+    let terms: Vec<&str> = url
+        .split('&')
+        .filter_map(|pair| pair.strip_prefix("keyterm="))
+        .collect();
+    assert_eq!(terms.len(), 50, "{url}");
+    assert_eq!(terms[0], "Sawyer");
+    assert_eq!(terms[1], "term0");
+    assert!(url.contains("detect_language=true"));
+}
+
+#[test]
+fn clipy_errors_show_clipys_message() {
+    let reply = Arc::new(std::sync::Mutex::new((200u16, json!({}))));
+    let current = reply.clone();
+    let server = TestServer::start(move |_| {
+        let (status, body) = current.lock().unwrap().clone();
+        Reply::json(status, body).with_header("retry-after", "0")
+    });
+    let run = |status: u16, body: serde_json::Value| {
+        *reply.lock().unwrap() = (status, body);
+        transcribe_with_provider(
+            &audio(1.0, &[]),
+            &ProviderConfig::Clipy {
+                token: KEY.into(),
+                base_url: server.base(),
+                keyterms: vec![],
+            },
+            &CancelToken::new(),
+        )
+        .unwrap_err()
+        .to_string()
+    };
+    assert_eq!(
+        run(
+            402,
+            json!({ "err_code": "CLIPY_QUOTA_EXCEEDED", "err_msg": "You have used this month's minutes." })
+        ),
+        "Clipy transcription failed: You have used this month's minutes"
+    );
+    assert_eq!(
+        run(
+            401,
+            json!({ "err_code": "INVALID_AUTH", "err_msg": "Sign in to Clipy and send your Clipy token." })
+        ),
+        "Clipy transcription failed: your Clipy sign-in has expired. Sign in to Clipy again"
+    );
+    assert_eq!(
+        run(500, json!({ "secret": "BODY" })),
+        "Clipy transcription failed: Clipy answered HTTP 500"
+    );
+    // A rate limit is sent again once, then its message is shown.
+    let before = server.requests().len();
+    assert_eq!(
+        run(
+            429,
+            json!({ "err_msg": "Too many transcription requests. Try again shortly." })
+        ),
+        "Clipy transcription failed: Too many transcription requests. Try again shortly"
+    );
+    assert_eq!(server.requests().len(), before + 2);
 }

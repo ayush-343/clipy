@@ -42,6 +42,10 @@ pub struct LocalRecordingDto {
     transcript_gaps: Vec<String>,
     frames: Vec<FrameDto>,
     click_count: usize,
+    /// Stop sealed the video (see `library::sealed`): it can be uploaded.
+    sealed: bool,
+    /// Size of `recording.mp4`, for upload progress.
+    video_bytes: u64,
 }
 
 pub(super) fn read_json(path: &Path) -> Value {
@@ -126,6 +130,10 @@ pub(crate) fn read_in_dir(dir: &Path, id: &str) -> Result<LocalRecordingDto> {
         transcript_gaps,
         frames,
         click_count,
+        sealed: super::library::sealed(dir),
+        video_bytes: std::fs::metadata(dir.join("recording.mp4"))
+            .map(|m| m.len())
+            .unwrap_or(0),
     })
 }
 
@@ -190,7 +198,7 @@ pub fn read_local_recording(app: AppHandle, id: String) -> Result<LocalRecording
 }
 
 #[tauri::command]
-pub fn show_local_viewer(app: AppHandle, id: String) -> Result<(), String> {
+pub async fn show_local_viewer(app: AppHandle, id: String) -> Result<(), String> {
     show(&app, &id).map_err(|e| format!("{e:#}"))
 }
 
@@ -214,22 +222,45 @@ pub(crate) fn select_in_explorer(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(test, target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn validate_reveal_file(path: &Path) -> std::io::Result<()> {
+    if std::fs::metadata(path)?.is_file() {
+        Ok(())
+    } else {
+        Err(std::io::ErrorKind::NotFound.into())
+    }
+}
+
 #[tauri::command]
 pub fn reveal_local_recording_file(path: PathBuf) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    validate_reveal_file(&path).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+            crate::i18n::t("errors.recordingFileMissing")
+        }
+        _ => crate::i18n::t("errors.revealRecordingFileFailed"),
+    })?;
+
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("/usr/bin/open")
             .arg("-R")
             .arg(&path)
             .spawn()
-            .map_err(|e| e.to_string())?;
-        Ok(())
+            .map(|_| ())
+            .map_err(|_| crate::i18n::t("errors.revealRecordingFileFailed"))
     }
     #[cfg(target_os = "windows")]
     {
         select_in_explorer(&path)
+            .map_err(|_| crate::i18n::t("errors.revealRecordingFileFailed"))
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        reveal_in_file_manager(&path)
+            .map_err(|_| crate::i18n::t("errors.revealRecordingFileFailed"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = path;
         Err(crate::unsupported_on_this_platform(
@@ -238,10 +269,102 @@ pub fn reveal_local_recording_file(path: PathBuf) -> Result<(), String> {
     }
 }
 
+/// Linux: select the file in the desktop's file manager through the
+/// freedesktop `org.freedesktop.FileManager1.ShowItems` D-Bus call (Files,
+/// Dolphin, Nemo, Caja and Thunar answer it), or, where nothing answers,
+/// open the folder that holds it with `xdg-open`.
+#[cfg(target_os = "linux")]
+fn reveal_in_file_manager(path: &Path) -> std::io::Result<()> {
+    let shown = std::process::Command::new("dbus-send")
+        .args([
+            "--session",
+            "--print-reply",
+            "--dest=org.freedesktop.FileManager1",
+            "--type=method_call",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1.ShowItems",
+        ])
+        .arg(format!("array:string:{}", file_uri(path)))
+        .arg("string:")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if shown {
+        return Ok(());
+    }
+    let folder = path.parent().unwrap_or(path);
+    std::process::Command::new("xdg-open").arg(folder).spawn()?;
+    Ok(())
+}
+
+/// A `file://` URI for an absolute path, every byte outside the unreserved
+/// set and `/` percent-encoded (a comma would otherwise split dbus-send's
+/// array argument).
+#[cfg(target_os = "linux")]
+fn file_uri(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut uri = String::from("file://");
+    for &byte in path.as_os_str().as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                uri.push(byte as char)
+            }
+            _ => uri.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    uri
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reveal_rejects_a_missing_recording_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.arec");
+        assert_eq!(
+            validate_reveal_file(&path).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        assert_eq!(
+            reveal_local_recording_file(path),
+            Err(crate::i18n::t("errors.recordingFileMissing"))
+        );
+    }
+
+    #[test]
+    fn reveal_rejects_a_directory_in_place_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.arec");
+        std::fs::create_dir(&path).unwrap();
+        assert!(validate_reveal_file(&path).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn file_uris_escape_what_dbus_send_would_split_on() {
+        assert_eq!(
+            file_uri(Path::new("/home/a b/Clipy Local/x,y/recording.mp4")),
+            "file:///home/a%20b/Clipy%20Local/x%2Cy/recording.mp4"
+        );
+        assert_eq!(file_uri(Path::new("/tmp/é")), "file:///tmp/%C3%A9");
+    }
+
+    #[test]
+    fn reveal_accepts_a_recording_after_it_is_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording copy.arec");
+        let moved = dir.path().join("moved.arec");
+        std::fs::write(&path, "# Test recording").unwrap();
+        std::fs::rename(&path, &moved).unwrap();
+        assert!(validate_reveal_file(&path).is_err());
+        std::fs::rename(&moved, &path).unwrap();
+        assert!(validate_reveal_file(&path).is_ok());
+    }
 
     fn write(dir: &Path, name: &str, value: Value) {
         std::fs::write(dir.join(name), serde_json::to_vec(&value).unwrap()).unwrap();

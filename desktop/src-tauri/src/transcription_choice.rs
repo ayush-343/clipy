@@ -64,6 +64,22 @@
 //! and 0.09 on 4; the 110M models are 25 to 50 times faster than real time on
 //! one desktop core. On a slow two-core laptop v2 can make a dictation wait a
 //! few seconds, which is what `english-words` in the picker is for.
+//!
+//! Linux runs the same sherpa-onnx CPU models as Windows and no whisper.cpp,
+//! so it uses the Windows choices as they are: [`recommended_windows`] and
+//! [`listed_windows`], by the user's locale (`LANG`).
+//!
+//! A low-end PC ([`low_end`], decided 2026-12-07) never runs the 482 MB
+//! Parakeet English by default: under [`LOW_END_MEMORY_MB`] of memory or
+//! under [`LOW_END_CPUS`] logical processors. From the numbers above, v2
+//! needs 2 threads at 0.13 times real time on a 4-core box; with fewer than
+//! 4 logical processors those 2 threads are half or all of the machine, and
+//! the model (482 MB on disk, about a gigabyte in memory while it runs)
+//! pushes a 4 to 6 GB PC into swap next to the browser it is dictating into.
+//! Such a PC transcribes with Clipy cloud by default (`local::settings`), and
+//! its offline fallback is the light `english-words` (108 MB, 25 to 50 times
+//! faster than real time on one core) on an English PC. Settings still lists
+//! Parakeet English for anyone who picks it.
 
 pub const PARAKEET_ANE_EN: &str = "parakeet-ane-en";
 pub const PARAKEET_ANE_MULTILINGUAL: &str = "parakeet-ane-multilingual";
@@ -111,16 +127,28 @@ fn ultra_language(language: Option<&str>) -> bool {
         .is_some_and(|primary| primary != "en" && PARAKEET_V3_LANGUAGES.contains(&primary.as_str()))
 }
 
+/// Whether the Mac's language is known and none of the Parakeet models
+/// transcribe it (Hindi, Japanese, Chinese, Arabic and so on).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn beyond_parakeet(language: Option<&str>) -> bool {
+    primary_subtag(language).is_some_and(|primary| {
+        !primary.is_empty() && !PARAKEET_V3_LANGUAGES.contains(&primary.as_str())
+    })
+}
+
 /// The default model for this Mac, the one that downloads by itself, or
 /// `None` when only Apple Speech can run here. `language` is the Mac's
 /// first preferred language (`None` when unreadable, read as English).
-/// Parakeet on the Neural Engine where it runs (Ultra for v3's languages
-/// other than English, where the library knows it, else English v2), else
-/// the Parakeet 110M transducer, else Whisper small (a build with neither,
-/// which no release ships).
+/// Whisper small (about 99 languages) for a language no Parakeet model
+/// transcribes; otherwise Parakeet on the Neural Engine where it runs (Ultra
+/// for v3's languages other than English, where the library knows it, else
+/// English v2), else the Parakeet 110M transducer, else Whisper small (a
+/// build with neither, which no release ships).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn recommended(engines: Engines, language: Option<&str>) -> Option<&'static str> {
-    if engines.neural_engine {
+    if engines.whisper_small && beyond_parakeet(language) {
+        Some(WHISPER_SMALL)
+    } else if engines.neural_engine {
         if engines.ultra && ultra_language(language) {
             Some(PARAKEET_ANE_ULTRA)
         } else {
@@ -137,7 +165,10 @@ pub fn recommended(engines: Engines, language: Option<&str>) -> Option<&'static 
 
 /// The primary subtag of a system language tag (`en` for `en-US`, `zh` for
 /// `zh-Hans-CN`), lowercase, or `None` when the tag is missing or blank.
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", target_os = "linux")),
+    allow(dead_code)
+)]
 fn primary_subtag(language: Option<&str>) -> Option<String> {
     let language = language.map(str::trim).filter(|l| !l.is_empty())?;
     Some(
@@ -151,26 +182,60 @@ fn primary_subtag(language: Option<&str>) -> Option<String> {
 
 /// Whether a system language tag (`en`, `en-US`, `en_GB`) is English. An
 /// unknown language counts as English, the language most takes are in.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
 pub fn is_english(language: Option<&str>) -> bool {
     primary_subtag(language).is_none_or(|primary| primary == "en")
 }
 
+/// Total memory under this, in MiB, makes a PC low-end. Machines sold with
+/// 8 GB report 7.2 to 7.9 GiB once firmware and integrated graphics take
+/// their share, so the line sits at 7 GiB: 8 GB PCs are not low-end, 4 and
+/// 6 GB ones are.
+pub const LOW_END_MEMORY_MB: u64 = 7 * 1024;
+/// Fewer logical processors than this make a PC low-end: the CPU model runs
+/// on 2 threads, which would be half the machine or all of it.
+pub const LOW_END_CPUS: u32 = 4;
+
+/// What a PC runs speech on, as far as it could be read (`None` for a value
+/// that could not be).
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Hardware {
+    /// Total physical memory the OS reports, in MiB.
+    pub memory_mb: Option<u64>,
+    /// Logical processors.
+    pub logical_cpus: Option<u32>,
+}
+
+/// Whether a PC is too slow to run speech-to-text on its CPU without
+/// slowing the user down: under [`LOW_END_MEMORY_MB`] of memory or under
+/// [`LOW_END_CPUS`] logical processors. A value that could not be read says
+/// nothing; a PC with neither known is not low-end, so a failed read never
+/// changes what Clipy did before.
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+pub fn low_end(hardware: Hardware) -> bool {
+    hardware.memory_mb.is_some_and(|mb| mb < LOW_END_MEMORY_MB)
+        || hardware.logical_cpus.is_some_and(|cpus| cpus < LOW_END_CPUS)
+}
+
 /// The model Windows Settings recommends for the PC's locale (`None` when
 /// unreadable, read as English), the one that downloads by itself there:
-/// Parakeet English (0.6B v2) on an English PC, Whisper base otherwise.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub fn recommended_windows(language: Option<&str>) -> &'static str {
-    if is_english(language) {
-        PARAKEET_EN
-    } else {
-        MULTILINGUAL
+/// Parakeet English (0.6B v2) on an English PC, Whisper base otherwise. A
+/// low-end PC ([`low_end`]) gets the light `english-words` instead of
+/// Parakeet English, so the 482 MB model never downloads or runs by itself
+/// there.
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+pub fn recommended_windows(language: Option<&str>, low_end: bool) -> &'static str {
+    match (is_english(language), low_end) {
+        (true, false) => PARAKEET_EN,
+        (true, true) => ENGLISH_WORDS,
+        (false, _) => MULTILINGUAL,
     }
 }
 
 /// The CPU models Windows Settings offers, in order, the default included
 /// (`list` drops the repeat).
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
 const WINDOWS_MODELS: [&str; 3] = [PARAKEET_EN, ENGLISH_WORDS, MULTILINGUAL];
 
 /// The models Settings offers besides the default, in order: Parakeet
@@ -217,9 +282,9 @@ pub fn listed(engines: Engines, language: Option<&str>, in_use: Option<&str>) ->
 /// Windows Settings' rows: the model recommended for the PC's language,
 /// then the other CPU models (Parakeet English, the 110M word-list model,
 /// Whisper base), then the model in use when it is none of those.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub fn listed_windows(language: Option<&str>, in_use: Option<&str>) -> Vec<String> {
-    list(Some(recommended_windows(language)), &WINDOWS_MODELS, in_use)
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+pub fn listed_windows(language: Option<&str>, low_end: bool, in_use: Option<&str>) -> Vec<String> {
+    list(Some(recommended_windows(language, low_end)), &WINDOWS_MODELS, in_use)
 }
 
 fn list(default_model: Option<&str>, others: &[&str], in_use: Option<&str>) -> Vec<String> {
@@ -299,16 +364,8 @@ mod tests {
                 "{language}"
             );
         }
-        // English, an unknown language and languages Parakeet does not
-        // transcribe keep v2.
-        for language in [
-            Some("en-GB"),
-            None,
-            Some(" "),
-            Some("hi-IN"),
-            Some("ja-JP"),
-            Some("zh-Hans-CN"),
-        ] {
+        // English and an unknown language keep v2.
+        for language in [Some("en-GB"), None, Some(" ")] {
             assert_eq!(
                 recommended(APPLE_SILICON, language),
                 Some(PARAKEET_ANE_EN),
@@ -317,6 +374,28 @@ mod tests {
         }
         // Without the Neural Engine nothing changes by language.
         assert_eq!(recommended(INTEL, Some("de-DE")), Some(ENGLISH_WORDS));
+    }
+
+    #[test]
+    fn languages_parakeet_does_not_transcribe_default_to_whisper_small() {
+        for language in ["hi-IN", "ja-JP", "zh-Hans-CN", "ar", "ko-KR"] {
+            for engines in [APPLE_SILICON, INTEL] {
+                assert_eq!(
+                    recommended(engines, Some(language)),
+                    Some(WHISPER_SMALL),
+                    "{language}"
+                );
+            }
+        }
+        // A build without Whisper small keeps its usual default.
+        let no_whisper_small = Engines {
+            whisper_small: false,
+            ..APPLE_SILICON
+        };
+        assert_eq!(
+            recommended(no_whisper_small, Some("ja-JP")),
+            Some(PARAKEET_ANE_EN)
+        );
     }
 
     #[test]
@@ -410,11 +489,71 @@ mod tests {
 
     #[test]
     fn windows_recommends_parakeet_english_on_an_english_pc() {
-        assert_eq!(recommended_windows(Some("en-US")), PARAKEET_EN);
-        assert_eq!(recommended_windows(None), PARAKEET_EN);
+        assert_eq!(recommended_windows(Some("en-US"), false), PARAKEET_EN);
+        assert_eq!(recommended_windows(None, false), PARAKEET_EN);
         // v2 is English only: other languages keep Whisper base.
-        assert_eq!(recommended_windows(Some("de-DE")), MULTILINGUAL);
-        assert_eq!(recommended_windows(Some("hi-IN")), MULTILINGUAL);
+        assert_eq!(recommended_windows(Some("de-DE"), false), MULTILINGUAL);
+        assert_eq!(recommended_windows(Some("hi-IN"), false), MULTILINGUAL);
+    }
+
+    #[test]
+    fn a_low_end_pc_never_gets_parakeet_english_by_default() {
+        assert_eq!(recommended_windows(Some("en-US"), true), ENGLISH_WORDS);
+        assert_eq!(recommended_windows(None, true), ENGLISH_WORDS);
+        assert_eq!(recommended_windows(Some("de-DE"), true), MULTILINGUAL);
+        // Still offered, after the light default, for anyone who picks it.
+        assert_eq!(
+            listed_windows(Some("en-US"), true, None),
+            [ENGLISH_WORDS, PARAKEET_EN, MULTILINGUAL]
+        );
+    }
+
+    fn pc(memory_gb: f64, cpus: u32) -> Hardware {
+        Hardware {
+            memory_mb: Some((memory_gb * 1024.0) as u64),
+            logical_cpus: Some(cpus),
+        }
+    }
+
+    #[test]
+    fn low_end_is_under_7_gib_or_under_4_logical_processors() {
+        // A 4 GB and a 6 GB laptop.
+        assert!(low_end(pc(3.8, 8)));
+        assert!(low_end(pc(5.9, 8)));
+        // Two cores without hyper-threading, or one core with it.
+        assert!(low_end(pc(16.0, 2)));
+        assert!(low_end(pc(16.0, 3)));
+        // An 8 GB PC reports a little under 8 GiB and is not low-end, even
+        // with integrated graphics taking its share.
+        assert!(!low_end(pc(7.8, 4)));
+        assert!(!low_end(pc(7.1, 4)));
+        assert!(!low_end(pc(16.0, 8)));
+        // Exactly at the lines.
+        assert!(!low_end(Hardware {
+            memory_mb: Some(LOW_END_MEMORY_MB),
+            logical_cpus: Some(LOW_END_CPUS),
+        }));
+        assert!(low_end(Hardware {
+            memory_mb: Some(LOW_END_MEMORY_MB - 1),
+            logical_cpus: Some(LOW_END_CPUS),
+        }));
+    }
+
+    #[test]
+    fn an_unread_value_says_nothing() {
+        assert!(!low_end(Hardware::default()));
+        assert!(low_end(Hardware {
+            memory_mb: None,
+            logical_cpus: Some(2),
+        }));
+        assert!(low_end(Hardware {
+            memory_mb: Some(4 * 1024),
+            logical_cpus: None,
+        }));
+        assert!(!low_end(Hardware {
+            memory_mb: Some(32 * 1024),
+            logical_cpus: None,
+        }));
     }
 
     #[test]
@@ -433,25 +572,25 @@ mod tests {
     #[test]
     fn windows_lists_its_recommendation_then_the_other_cpu_models() {
         assert_eq!(
-            listed_windows(Some("en-US"), None),
+            listed_windows(Some("en-US"), false, None),
             [PARAKEET_EN, ENGLISH_WORDS, MULTILINGUAL]
         );
         assert_eq!(
-            listed_windows(Some("fr-FR"), None),
+            listed_windows(Some("fr-FR"), false, None),
             [MULTILINGUAL, PARAKEET_EN, ENGLISH_WORDS]
         );
         // A model already in use is never listed twice.
         assert_eq!(
-            listed_windows(Some("en-US"), Some(ENGLISH_WORDS)),
+            listed_windows(Some("en-US"), false, Some(ENGLISH_WORDS)),
             [PARAKEET_EN, ENGLISH_WORDS, MULTILINGUAL]
         );
         // An earlier choice no longer offered stays listed, last.
         assert_eq!(
-            listed_windows(Some("en-US"), Some(ENGLISH_FAST)),
+            listed_windows(Some("en-US"), false, Some(ENGLISH_FAST)),
             [PARAKEET_EN, ENGLISH_WORDS, MULTILINGUAL, ENGLISH_FAST]
         );
         // Never v3, Ultra or Whisper small on Windows.
-        for model in listed_windows(Some("en-US"), None) {
+        for model in listed_windows(Some("en-US"), false, None) {
             assert!(
                 ![PARAKEET_ANE_MULTILINGUAL, PARAKEET_ANE_ULTRA, WHISPER_SMALL]
                     .contains(&model.as_str())

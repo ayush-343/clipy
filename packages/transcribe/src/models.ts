@@ -6,7 +6,7 @@
  * every file has verified, so a model folder is either complete or absent.
  */
 import { createHash, randomBytes, type Hash } from "node:crypto";
-import { createReadStream, existsSync, readFileSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import { mkdir, open, readdir, rename, rm, stat, writeFile, type FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, posix, win32 } from "node:path";
@@ -159,12 +159,13 @@ function unknownModelError(model: string): Error {
 }
 
 export function modelStatus(model: LocalModelId, modelDir?: string): { installed: boolean; dir: string } {
-  if (!(model in LOCAL_MODELS)) throw unknownModelError(model);
+  // Own keys only: "constructor" or "toString" are inherited, not models.
+  if (!Object.hasOwn(LOCAL_MODELS, model)) throw unknownModelError(model);
   const dir = join(modelDir ?? defaultModelDir(), model);
   let installed = false;
   try {
     const marker = JSON.parse(readFileSync(join(dir, MARKER), "utf8")) as { version?: string };
-    installed = marker.version === MODEL_VERSIONS[model] && Object.values(modelFilePaths(model, dir)).every((p) => existsSync(p));
+    installed = marker.version === MODEL_VERSIONS[model] && Object.values(modelFilePaths(model, dir)).every((p) => statSync(p).isFile());
   } catch {
     installed = false;
   }
@@ -172,10 +173,10 @@ export function modelStatus(model: LocalModelId, modelDir?: string): { installed
 }
 
 export function formatBytes(n: number): string {
-  if (n >= 1_000_000_000) {
+  if (n >= 1_000_000_000 || Math.round(n / 1_000_000) >= 1_000) {
     return `${(n / 1_000_000_000).toFixed(1)} GB`;
   }
-  if (n >= 1_000_000) {
+  if (n >= 1_000_000 || Math.round(n / 1_000) >= 1_000) {
     return `${Math.round(n / 1_000_000)} MB`;
   }
   return `${Math.round(n / 1_000)} KB`;
@@ -312,7 +313,7 @@ async function transfer(
   // A file that already reached its full size (the process stopped before
   // renaming it) needs no request at all if it verifies.
   if (offset > 0 && maxBytes !== undefined && offset >= maxBytes) {
-    if (offset === maxBytes && (await fileMatches(dest, sha256))) {
+    if (offset === maxBytes && (await fileMatches(dest, sha256, signal))) {
       onBytes?.(offset);
       return;
     }
@@ -585,8 +586,8 @@ export async function downloadModel(
   model: LocalModelId,
   options: { modelDir?: string; signal?: AbortSignal; onProgress?: (fraction: number) => void } = {},
 ): Promise<string> {
+  if (!Object.hasOwn(LOCAL_MODELS, model)) throw unknownModelError(model);
   const spec = LOCAL_MODELS[model];
-  if (!spec) throw unknownModelError(model);
   const root = options.modelDir ?? defaultModelDir();
   const status = modelStatus(model, root);
   const installedFiles = spec.files.flatMap<ModelFileDigest>((file) => file.archive?.members ?? [file]);

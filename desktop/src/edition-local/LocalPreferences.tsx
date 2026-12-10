@@ -7,7 +7,8 @@ import { Icon, InlineSelect, Notice, SectionTitle, SettingRow } from "../compone
 import { MeetingSettings } from "../components/recorder/MeetingSettings";
 import { LOCAL_PROJECT_URL } from "../lib/edition";
 import { useDesktopT, type DesktopT } from "../lib/messages";
-import { deviceName, isWindows } from "../lib/platform";
+import { deviceName, hasAppleSpeech } from "../lib/platform";
+import { TRANSCRIPTION_PROVIDERS } from "./transcriptionProviders";
 import {
   cancelLocalModelDownload,
   downloadLocalModel,
@@ -72,22 +73,26 @@ interface TranscriptionOption {
   provider: string;
 }
 
+/** A provider with the user's own key: the audio goes to it. */
+const PROVIDER_TRANSCRIPTION: TranscriptionOption[] = TRANSCRIPTION_PROVIDERS.map((p) => ({
+  value: p.kind as TranscriptionChoice,
+  label: `${p.name} (your key)`,
+  provider: p.name,
+}));
+
 const MAC_TRANSCRIPTION: TranscriptionOption[] = [
   { value: "apple", label: "On this Mac (Apple Speech)", provider: "" },
+  ...PROVIDER_TRANSCRIPTION,
 ];
 
 const WINDOWS_TRANSCRIPTION: TranscriptionOption[] = [
   { value: "local:english-fast", label: "English, fast (download, about 104 MB)", provider: "" },
   { value: "local:multilingual", label: "All languages (download, about 161 MB)", provider: "" },
-  { value: "openai", label: "OpenAI (your key)", provider: "OpenAI" },
-  { value: "groq", label: "Groq (your key)", provider: "Groq" },
-  { value: "deepgram", label: "Deepgram (your key)", provider: "Deepgram" },
-  { value: "assemblyai", label: "AssemblyAI (your key)", provider: "AssemblyAI" },
-  { value: "elevenlabs", label: "ElevenLabs (your key)", provider: "ElevenLabs" },
-  { value: "gemini", label: "Gemini (your key)", provider: "Gemini" },
+  ...PROVIDER_TRANSCRIPTION,
 ];
 
-const TRANSCRIPTION_OPTIONS = isWindows ? WINDOWS_TRANSCRIPTION : MAC_TRANSCRIPTION;
+// Windows and Linux transcribe with a downloaded model; only the Mac has Apple Speech.
+const TRANSCRIPTION_OPTIONS = hasAppleSpeech ? MAC_TRANSCRIPTION : WINDOWS_TRANSCRIPTION;
 
 function choiceOf(settings: LocalSettingsDto["transcription"]): TranscriptionChoice {
   if (settings.kind === "local") return `local:${settings.localModel ?? "english-fast"}`;
@@ -250,13 +255,19 @@ function ModelProviderSection({
   const [replacingKey, setReplacingKey] = useState(false);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<SaveMessage | null>(null);
+  // A save owns only the edits present when it was submitted.
+  const revision = useRef(0);
+  const edited = () => {
+    revision.current += 1;
+    setMessage(null);
+  };
   const info = PROVIDERS.find((p) => p.value === preset) ?? PROVIDERS[0];
   // A stored key belongs to the stored provider; a newly picked one starts empty.
   const hasKey = stored.hasApiKey && preset === stored.preset;
 
   const choose = (next: ModelPreset) => {
+    edited();
     setPreset(next);
-    setMessage(null);
     setKeyDraft("");
     setReplacingKey(false);
     if (next !== stored.preset) {
@@ -269,6 +280,7 @@ function ModelProviderSection({
   };
 
   const save = async () => {
+    const submittedRevision = revision.current;
     setSaving(true);
     setMessage(null);
     try {
@@ -284,9 +296,10 @@ function ModelProviderSection({
               : keyUpdate(keyDraft, replacingKey),
         },
       });
+      onSaved(next);
+      if (revision.current !== submittedRevision) return;
       setKeyDraft("");
       setReplacingKey(false);
-      onSaved(next);
       setMessage({
         tone: "ok",
         text:
@@ -321,8 +334,13 @@ function ModelProviderSection({
             hasKey={hasKey}
             draft={keyDraft}
             replacing={replacingKey}
-            onDraft={setKeyDraft}
-            onReplace={setReplacingKey}
+            onDraft={(value) => {
+              edited();
+              setKeyDraft(value);
+              // A first key save can make hasKey true while this draft is newer.
+              setReplacingKey(true);
+            }}
+            onReplace={(value) => { edited(); setReplacingKey(value); }}
             optional={info.key === "optional"}
             t={t}
           />
@@ -338,7 +356,7 @@ function ModelProviderSection({
                 : t("local.preferences.model.modelPlaceholder")
             }
             value={model}
-            onChange={(event) => setModel(event.target.value)}
+            onChange={(event) => { edited(); setModel(event.target.value); }}
             className={FIELD}
           />
         )}
@@ -353,7 +371,7 @@ function ModelProviderSection({
                 : t("local.preferences.model.baseUrlPlaceholder")
             }
             value={baseUrl}
-            onChange={(event) => setBaseUrl(event.target.value)}
+            onChange={(event) => { edited(); setBaseUrl(event.target.value); }}
             className={FIELD}
           />
         )}
@@ -502,6 +520,12 @@ function TranscriptionSection({
   const [replacingKey, setReplacingKey] = useState(false);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<SaveMessage | null>(null);
+  // A save owns only the edits present when it was submitted.
+  const revision = useRef(0);
+  const edited = () => {
+    revision.current += 1;
+    setMessage(null);
+  };
   const [removing, setRemoving] = useState<LocalModelId | null>(null);
   const [models, setModels] = useState<LocalModelStatusDto[]>([]);
   const [progress, setProgress] = useState<LocalModelProgressDto | null>(null);
@@ -520,12 +544,12 @@ function TranscriptionSection({
   const dirty = choice !== choiceOf(stored) || (keyed && (keyDraft.trim() !== "" || replacingKey || model.trim() !== (stored.model ?? "")));
 
   const refreshModels = useCallback(() => {
-    if (!isWindows) return;
+    if (hasAppleSpeech) return;
     localModelStatus().then(setModels).catch(() => {});
   }, []);
 
   useEffect(() => {
-    if (!isWindows) return;
+    if (hasAppleSpeech) return;
     refreshModels();
     let disposed = false;
     let off: (() => void) | undefined;
@@ -553,14 +577,15 @@ function TranscriptionSection({
   }, [refreshModels]);
 
   const choose = (next: TranscriptionChoice) => {
+    edited();
     setChoice(next);
-    setMessage(null);
     setKeyDraft("");
     setReplacingKey(false);
     setModel(next === choiceOf(stored) ? stored.model ?? "" : "");
   };
 
   const save = async () => {
+    const submittedRevision = revision.current;
     setSaving(true);
     setMessage(null);
     try {
@@ -572,9 +597,10 @@ function TranscriptionSection({
           apiKey: keyed ? keyUpdate(keyDraft, replacingKey) : { action: "keep" },
         },
       });
+      onSaved(next);
+      if (revision.current !== submittedRevision) return;
       setKeyDraft("");
       setReplacingKey(false);
-      onSaved(next);
       setMessage({ tone: "ok", text: t("local.preferences.transcription.saved") });
     } catch (err) {
       setMessage({ tone: "error", text: String(err) });
@@ -626,19 +652,10 @@ function TranscriptionSection({
     });
   };
 
-  if (!isWindows) {
-    return (
-      <SettingRow
-        title={t("local.preferences.transcription.title")}
-        subtitle={t("local.preferences.transcription.macSubtitle")}
-      />
-    );
-  }
-
   return (
     <SettingRow
       title={t("local.preferences.transcription.title")}
-      subtitle={t("local.preferences.transcription.windowsSubtitle")}
+      subtitle={t(hasAppleSpeech ? "local.preferences.transcription.macKeySubtitle" : "local.preferences.transcription.windowsSubtitle", { device: deviceName })}
       trailing={
         <InlineSelect<TranscriptionChoice>
           ariaLabel={t("local.preferences.transcription.title")}
@@ -669,8 +686,13 @@ function TranscriptionSection({
             hasKey={hasKey}
             draft={keyDraft}
             replacing={replacingKey}
-            onDraft={setKeyDraft}
-            onReplace={setReplacingKey}
+            onDraft={(value) => {
+              edited();
+              setKeyDraft(value);
+              // A first key save can make hasKey true while this draft is newer.
+              setReplacingKey(true);
+            }}
+            onReplace={(value) => { edited(); setReplacingKey(value); }}
             t={t}
           />
         )}
@@ -681,7 +703,7 @@ function TranscriptionSection({
             aria-label={t("local.preferences.transcription.modelLabel")}
             placeholder={t("local.preferences.transcription.modelPlaceholder")}
             value={model}
-            onChange={(event) => setModel(event.target.value)}
+            onChange={(event) => { edited(); setModel(event.target.value); }}
             className={FIELD}
           />
         )}
@@ -739,7 +761,7 @@ export function LocalPreferences({ version, onWhatsNew }: { version: string | nu
       )}
       <div className="px-5 pt-3">
         <Notice tone="info">
-          {t(isWindows ? "local.preferences.privacyNoticeWindows" : "local.preferences.privacyNoticeMac", { device: deviceName })}
+          {t(hasAppleSpeech ? "local.preferences.privacyNoticeMac" : "local.preferences.privacyNoticeWindows", { device: deviceName })}
         </Notice>
       </div>
 

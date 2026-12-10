@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { open } from "@tauri-apps/plugin-shell";
 import { useTranslations } from "use-intl";
 import {
@@ -25,7 +25,7 @@ import {
 } from "../../lib/bridge";
 import { formatHotkey } from "../../lib/hotkey";
 import { showWhatsNewWindow } from "../../lib/whatsNew";
-import { deviceName, isMacOS, isWindows } from "../../lib/platform";
+import { deviceName, isLinux, isMacOS, isWindows, osName } from "../../lib/platform";
 import { LOCALES, LOCALE_INFO, useLanguageChoice, type LanguageChoice } from "../../lib/i18n";
 import LocalModePanel from "../LocalModePanel";
 import { PlanRow } from "../UpgradePrompt";
@@ -34,11 +34,9 @@ import { LocalPreferences } from "../../edition-local/LocalPreferences";
 import { CameraLookRows } from "./CameraLookRows";
 import { CameraViewRows } from "./CameraViewRows";
 import { ShortcutsEditor } from "./ShortcutsEditor";
-import { TranscriptionDictionary } from "./TranscriptionDictionary";
-import { TranscriptCleanup } from "./TranscriptCleanup";
-import { TranscriptionSettings } from "./TranscriptionSettings";
+import { TranscriptionTab } from "./TranscriptionTab";
 import { WindowCaptureChoice } from "./WindowCaptureChoice";
-import { Icon, InlineSelect, PrimaryButton, ScreenHeader, SectionTitle, SettingRow, Switch, Tabs, tabKeyTarget, type IconName } from "./ui";
+import { Icon, InlineSelect, PrimaryButton, SectionTitle, SettingRow, Switch, tabKeyTarget, type IconName } from "./ui";
 
 export type SettingsTab = "enhance" | "video" | "transcription" | "preferences" | "shortcuts";
 
@@ -86,16 +84,11 @@ export function settingsTabOrDefault(tab: string | null | undefined): SettingsTa
 }
 
 export interface SettingsSheetProps {
-  onBack: () => void;
+  /** The tab shown first when `tab` is not controlled. */
   initialTab?: SettingsTab;
-  /** "sheet" is the popover's compact Settings; "window" is the full
-   *  Settings window: a sidebar of the same tabs and a roomier pane. */
-  layout?: "sheet" | "window";
   /** Controlled tab, for the window (Rust can ask it to show a tab). */
   tab?: SettingsTab;
   onTabChange?: (tab: SettingsTab) => void;
-  /** The sheet's "Open full settings" control, given the tab on screen. */
-  onOpenWindow?: (tab: SettingsTab) => void;
   user: DesktopUser | null;
   version: string | null;
   // Enhance
@@ -161,26 +154,16 @@ export interface SettingsSheetProps {
 }
 
 /**
- * Settings in five tabs (four in Clipy Local): Enhance,
- * Video & audio, Transcription, Preferences and Shortcuts. The popover shows
- * them as a sheet; the full Settings window (`routes/SettingsWindow.tsx`)
- * renders this same component with `layout="window"`, so both show the same
- * controls wired to the same handlers.
+ * Settings in five tabs (four in Clipy Local): Enhance, Video & audio,
+ * Transcription, Preferences and Shortcuts, shown in the Settings window
+ * (`routes/SettingsWindow.tsx`) with the tabs as a sidebar. It is the only
+ * place Settings appears: every Settings button in the popover opens that
+ * window (the popover's compact sheet is gone).
  */
 export function SettingsSheet(p: SettingsSheetProps) {
   const t = useTranslations("desktop.settings");
   const language = useLanguageChoice();
   const panelId = useId();
-  const dialogRef = useRef<HTMLDialogElement>(null);
-  useLayoutEffect(() => {
-    // Only the sheet is a dialog; the Settings window lays the tabs out itself.
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    // The official edition can open an in-window update dialog above Settings.
-    if (LOCAL_EDITION) dialog.showModal();
-    else dialog.show();
-    return () => dialog.close();
-  }, []);
   const [ownTab, setOwnTab] = useState<SettingsTab>(settingsTabOrDefault(p.initialTab));
   const tab = p.tab ? settingsTabOrDefault(p.tab) : ownTab;
   const setTab = (next: SettingsTab) => {
@@ -485,7 +468,7 @@ export function SettingsSheet(p: SettingsSheetProps) {
             </SettingRow>
             <SettingRow
               title={t("setup.title")}
-              subtitle={t("setup.subtitle", { os: isWindows ? "Windows" : "macOS" })}
+              subtitle={t("setup.subtitle", { os: osName })}
             >
               <button type="button" onClick={() => act(p.onSetupGuide)} className="rounded-lg bg-row px-2.5 py-1 text-[12px] font-medium text-ink-text hover:bg-row-hover">
                 {t("setup.open")}
@@ -496,10 +479,7 @@ export function SettingsSheet(p: SettingsSheetProps) {
 
         {tab === "transcription" && HAS_TRANSCRIPTION_TAB && (
           <div key="transcription" className="clipy-fade-in pb-4">
-            <TranscriptionSettings heading={t("transcriptionTab.modelTitle")} />
-            <SectionTitle>{t("transcriptionTab.wordsTitle")}</SectionTitle>
-            <TranscriptCleanup />
-            <TranscriptionDictionary />
+            <TranscriptionTab />
           </div>
         )}
 
@@ -555,7 +535,7 @@ export function SettingsSheet(p: SettingsSheetProps) {
             <SectionTitle>{t("sections.language")}</SectionTitle>
             <SettingRow
               title={t("language.title")}
-              subtitle={t("language.subtitle", { os: isWindows ? "Windows" : "macOS" })}
+              subtitle={t("language.subtitle", { os: osName })}
               trailing={
                 <InlineSelect<string>
                   ariaLabel={t("language.label")}
@@ -579,7 +559,9 @@ export function SettingsSheet(p: SettingsSheetProps) {
                     ? t("launchAtLogin.approval")
                     : loginItem === "unavailable"
                       ? t("launchAtLogin.unavailable")
-                      : t("launchAtLogin.subtitle")
+                      : isLinux
+                        ? t("launchAtLogin.subtitleLinux")
+                        : t("launchAtLogin.subtitle")
                 }
                 trailing={
                   <Switch
@@ -592,11 +574,14 @@ export function SettingsSheet(p: SettingsSheetProps) {
                 }
               />
             )}
-            <SettingRow
-              title={t("showInDock.title")}
-              subtitle={t("showInDock.subtitle")}
-              trailing={<Switch checked={p.showInDock} busy={saving === "dock"} onChange={(v) => void guarded("dock", () => p.onShowInDock(v))} label={t("showInDock.title")} />}
-            />
+            {/* Linux has no Dock, and the setting changes nothing there. */}
+            {!isLinux && (
+              <SettingRow
+                title={t("showInDock.title")}
+                subtitle={t("showInDock.subtitle")}
+                trailing={<Switch checked={p.showInDock} busy={saving === "dock"} onChange={(v) => void guarded("dock", () => p.onShowInDock(v))} label={t("showInDock.title")} />}
+              />
+            )}
             {loginItemError && <p role="alert" className="px-5 pt-2 text-[12px] text-flash-600">{loginItemError}</p>}
 
             <SectionTitle>{t("sections.recording")}</SectionTitle>
@@ -731,53 +716,7 @@ export function SettingsSheet(p: SettingsSheetProps) {
     </>
   );
 
-  if (p.layout === "window") {
-    return <SettingsWindowLayout title={t("title")} tabs={tabs} tab={tab} onTab={setTab} body={body} panelId={panelId} />;
-  }
-
-  return (
-    <dialog
-      ref={dialogRef}
-      aria-label={t("title")}
-      className="clipy-sheet clipy-settings m-0 h-full max-h-none w-full max-w-none border-0 p-0 text-inherit backdrop:bg-transparent"
-      onCancel={(event) => { event.preventDefault(); p.onBack(); }}
-      onKeyDown={(event) => {
-        if (!LOCAL_EDITION || event.key !== "Tab" || event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey) return;
-        // WKWebView otherwise visits the web area and the dialog itself
-        // between the last and first controls of a modal sheet.
-        const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(
-          ":is(button, input, textarea, select, a[href], [tabindex]):not(:disabled)",
-        )).filter((element) => element.tabIndex >= 0 && element.getClientRects().length > 0);
-        const first = controls[0];
-        const last = controls[controls.length - 1];
-        if (event.target !== (event.shiftKey ? first : last)) return;
-        event.preventDefault();
-        (event.shiftKey ? last : first).focus();
-      }}
-    >
-      <ScreenHeader
-        title={t("title")}
-        onBack={p.onBack}
-        trailing={
-          p.onOpenWindow && (
-            <button
-              type="button"
-              onClick={() => p.onOpenWindow?.(tab)}
-              title={t("openWindowHint")}
-              className="flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[12px] font-semibold text-sheet-link hover:bg-row"
-            >
-              <Icon name="expand" size={14} />
-              {t("openWindow")}
-            </button>
-          )
-        }
-      />
-      <Tabs panelId={panelId} label={t("title")} tabs={tabs} value={tab} onChange={setTab} />
-      <div id={panelId} role="tabpanel" aria-labelledby={`${panelId}-${tab}`} className="clipy-scroll">
-        {body}
-      </div>
-    </dialog>
-  );
+  return <SettingsWindowLayout title={t("title")} tabs={tabs} tab={tab} onTab={setTab} body={body} panelId={panelId} />;
 }
 
 /**

@@ -73,16 +73,26 @@ export function parseClientList(text: string): number[] {
 
 /** `xwininfo -id <id>`: absolute geometry and whether it is on screen. */
 export function parseWindowGeometry(text: string): (Rect & { viewable: boolean }) | null {
+  // xwininfo prints the window title on its header line, so read each field
+  // only from a line that holds nothing but that field. A page titled
+  // "Width: 12" must not be taken for the window's size.
+  const lines = text.split(/\r?\n/).map((line) => line.trim());
   const num = (label: string) => {
-    const m = new RegExp(`${label}:\\s+(-?\\d+)`).exec(text);
-    return m ? Number(m[1]) : null;
+    const re = new RegExp(`^${label}:\\s+(-?\\d+)$`);
+    let value: number | null = null;
+    for (const line of lines) {
+      const m = re.exec(line);
+      if (m) value = Number(m[1]);
+    }
+    return value;
   };
   const x = num("Absolute upper-left X");
   const y = num("Absolute upper-left Y");
   const width = num("Width");
   const height = num("Height");
   if (x === null || y === null || width === null || height === null) return null;
-  return { x, y, width, height, viewable: /Map State:\s+IsViewable/.test(text) };
+  const viewable = lines.some((line) => /^Map State:\s+IsViewable$/.test(line));
+  return { x, y, width, height, viewable };
 }
 
 const XPROP_ESCAPES: Readonly<Record<string, number>> = { n: 0x0a, t: 0x09, r: 0x0d, b: 0x08, f: 0x0c, v: 0x0b, a: 0x07 };
@@ -198,7 +208,8 @@ export async function defaultSinkMonitor(run: Runner = realRunner, env: NodeJS.P
     return sinkFromDirect.endsWith(".monitor") ? sinkFromDirect : `${sinkFromDirect}.monitor`;
   }
   // PulseAudio < 14 has no `get-default-sink` subcommand; fall back to `pactl info`.
-  const info = await run("pactl", ["info"], env);
+  // Its labels are translated ("Standard-Ziel:" in German), so ask for the C locale.
+  const info = await run("pactl", ["info"], { ...env, LC_ALL: "C" });
   if (info.status !== 0) return null;
   const m = /^Default Sink:[ \t]*(.+)$/m.exec(info.stdout);
   const sinkFromInfo = m ? m[1].trim() : "";
@@ -230,7 +241,8 @@ export function parseAvfoundationDevices(text: string): AvfoundationDevices {
     else if (/AVFoundation audio devices/i.test(line)) section = "audio";
     else if (section) {
       const m = /\]\s*\[(\d+)\]\s+(.+?)\s*$/.exec(line);
-      if (m) out[section].push({ index: Number(m[1]), name: m[2] });
+      // FFmpeg 9.1 appends "[uid:...]" and "[serial:...]" tags after the name.
+      if (m) out[section].push({ index: Number(m[1]), name: m[2].replace(/(?:\s+\[(?:uid|serial):[^\]]*\])+$/, "") });
     }
   }
   return out;

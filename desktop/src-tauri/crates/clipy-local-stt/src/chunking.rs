@@ -1,6 +1,6 @@
 //! Pure planning and merging for chunked transcription: where to cut a long
 //! recording (inside silences, so no word is split) and how to put the
-//! pieces' segments back on one timeline. A line-for-line port of
+//! pieces' segments back on one timeline. Planning and grouping mirror
 //! `packages/transcribe/src/chunking.ts`; keep the two in step.
 //!
 //! The planner always returns pieces that fit the engine's hard limit,
@@ -317,6 +317,162 @@ pub fn tokens_in_core(
         .collect()
 }
 
+/// One successfully decoded piece, with timestamps relative to its extracted audio.
+pub struct ChunkTokenResult<'a> {
+    pub plan: ChunkPlan,
+    pub tokens: &'a [String],
+    pub timestamps: &'a [f64],
+}
+
+const MAX_ALIGN_TOKENS: usize = 256;
+const MAX_TOKEN_DRIFT_SEC: f64 = 0.5;
+type TimedToken = (String, f64);
+
+/// Reconcile adjacent token streams in their actual shared audio. Adapted from
+/// the TypeScript approach in clipy-recorder/clipy#1042: align a
+/// bounded sequence, then switch streams after the match nearest the core cut.
+/// Without a reliable match, retain each core as before. Never bridge a missing
+/// piece (failed, skipped or using segment timestamps instead).
+pub fn merge_chunk_tokens(chunks: &[ChunkTokenResult<'_>]) -> Vec<TimedToken> {
+    let mut out = Vec::new();
+    let mut pending: Vec<TimedToken> = Vec::new();
+    let mut previous: Option<ChunkPlan> = None;
+    for chunk in chunks {
+        let plan = chunk.plan;
+        let mut next: Vec<TimedToken> = chunk
+            .tokens
+            .iter()
+            .zip(chunk.timestamps)
+            .filter(|(_, t)| t.is_finite())
+            .map(|(token, t)| (token.clone(), t + plan.extract_start_sec))
+            .collect();
+        let seam = previous.and_then(|prev| {
+            (prev.index.checked_add(1) == Some(plan.index)
+                && prev.keep_end_sec == plan.keep_start_sec)
+                .then(|| token_seam(&pending, &next, &prev, &plan))
+                .flatten()
+        });
+        if let Some((left, right)) = seam {
+            out.extend(pending.drain(..=left));
+            next.drain(..=right);
+        } else {
+            if let Some(prev) = previous {
+                out.extend(pending.drain(..).filter(|(_, t)| *t < prev.keep_end_sec));
+            }
+            next.retain(|(_, t)| *t >= plan.keep_start_sec);
+        }
+        pending = next;
+        previous = Some(plan);
+    }
+    if let Some(prev) = previous {
+        out.extend(pending.into_iter().filter(|(_, t)| *t < prev.keep_end_sec));
+    }
+    // Preserve decoder sequence (including subwords), not a sort by jittered time.
+    let mut last = f64::NEG_INFINITY;
+    for (_, time) in &mut out {
+        *time = time.max(last);
+        last = *time;
+    }
+    out
+}
+
+/// Indices into the shared audio, capped around the cut. Two linear passes
+/// avoid allocating an unbounded candidate list for an unusual decoder answer.
+fn shared_tokens(tokens: &[TimedToken], from: f64, to: f64, cut: f64) -> Vec<usize> {
+    let shared = || {
+        tokens
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, t))| *t >= from && *t < to)
+    };
+    let (mut count, mut before) = (0usize, 0usize);
+    for (_, (_, time)) in shared() {
+        count += 1;
+        before += usize::from(*time < cut);
+    }
+    let start = before
+        .saturating_sub(MAX_ALIGN_TOKENS / 2)
+        .min(count.saturating_sub(MAX_ALIGN_TOKENS));
+    shared()
+        .skip(start)
+        .take(MAX_ALIGN_TOKENS)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn token_seam(
+    left: &[TimedToken],
+    right: &[TimedToken],
+    a: &ChunkPlan,
+    b: &ChunkPlan,
+) -> Option<(usize, usize)> {
+    let from = a.extract_start_sec.max(b.extract_start_sec);
+    let to = (a.extract_start_sec + a.extract_dur_sec).min(b.extract_start_sec + b.extract_dur_sec);
+    if to <= from {
+        return None;
+    }
+    let cut = b.keep_start_sec;
+    let li = shared_tokens(left, from, to, cut);
+    let ri = shared_tokens(right, from, to, cut);
+    #[derive(Clone, Copy, Default)]
+    struct Cell {
+        count: usize,
+        drift: f64,
+        step: u8,
+    }
+    let better = |x: Cell, y: Cell| x.count > y.count || (x.count == y.count && x.drift < y.drift);
+    let width = ri.len() + 1;
+    let mut dp = vec![Cell::default(); (li.len() + 1) * width];
+    for i in 1..=li.len() {
+        for j in 1..=ri.len() {
+            let up = dp[(i - 1) * width + j];
+            let back = dp[i * width + j - 1];
+            let mut best = if better(back, up) {
+                Cell { step: 1, ..back }
+            } else {
+                Cell { step: 0, ..up }
+            };
+            let x = &left[li[i - 1]];
+            let y = &right[ri[j - 1]];
+            let drift = (x.1 - y.1).abs();
+            if x.0 == y.0 && drift <= MAX_TOKEN_DRIFT_SEC {
+                let diag = dp[(i - 1) * width + j - 1];
+                let matched = Cell {
+                    count: diag.count + 1,
+                    drift: diag.drift + drift,
+                    step: 2,
+                };
+                if better(matched, best) {
+                    best = matched;
+                }
+            }
+            dp[i * width + j] = best;
+        }
+    }
+    let (mut i, mut j) = (li.len(), ri.len());
+    let mut nearest = f64::INFINITY;
+    let mut seam = None;
+    while i > 0 && j > 0 {
+        match dp[i * width + j].step {
+            0 => i -= 1,
+            1 => j -= 1,
+            _ => {
+                i -= 1;
+                j -= 1;
+                let x = &left[li[i]];
+                let y = &right[ri[j]];
+                let distance = ((x.1 + y.1) / 2.0 - cut).abs();
+                // A repeated punctuation mark alone is not evidence of shared speech.
+                if has_letter_or_digit(&x.0) && distance < nearest {
+                    nearest = distance;
+                    seam = Some((li[i], ri[j]));
+                }
+            }
+        }
+    }
+    seam
+}
+
 /// Segments that are already on the recording's timeline (seconds) as sorted, non-overlapping ms segments.
 pub fn to_timeline(segments: Vec<RelativeSegment>) -> Vec<Segment> {
     to_timeline_within(segments, f64::INFINITY)
@@ -348,12 +504,14 @@ pub struct TimedWord {
 /// Closing quotes and brackets that may follow a sentence end, and the
 /// sentence ends themselves: the same sets as `SENTENCE_END` in
 /// packages/transcribe/src/chunking.ts (ASCII, curly and CJK quotes, the
-/// ellipsis and the full-width marks).
+/// ellipsis, full-width marks, and Indic/Arabic/Armenian/Ethiopic/Myanmar/Khmer
+/// sentence-ending punctuation).
 const SENTENCE_CLOSERS: [char; 10] = [
     '"', '\'', '\u{2019}', '\u{201D}', ')', ']', '}', '\u{300D}', '\u{300F}', '\u{FF09}',
 ];
-const SENTENCE_ENDS: [char; 7] = [
-    '.', '!', '?', '\u{2026}', '\u{3002}', '\u{FF01}', '\u{FF1F}',
+const SENTENCE_ENDS: [char; 16] = [
+    '.', '!', '?', '\u{2026}', '\u{3002}', '\u{FF01}', '\u{FF1F}', '\u{0964}', '\u{0965}',
+    '\u{061F}', '\u{06D4}', '\u{0589}', '\u{1362}', '\u{1367}', '\u{104B}', '\u{17D4}',
 ];
 
 fn ends_sentence(s: &str) -> bool {
@@ -394,46 +552,229 @@ fn tidy_punctuation(s: &str) -> String {
 /// Group words into readable segments: break at a sentence end once a segment
 /// has a few seconds in it, at a long pause, or once it runs too long.
 pub fn group_words_into_segments(words: &[TimedWord], joiner: &str) -> Vec<RelativeSegment> {
-    let mut segs = Vec::new();
-    let mut cur: Vec<&TimedWord> = Vec::new();
-    let flush = |cur: &mut Vec<&TimedWord>, segs: &mut Vec<RelativeSegment>| {
-        if cur.is_empty() {
-            return;
-        }
+    let placed: Vec<Placed> = words
+        .iter()
+        .map(|word| Placed { word, before: None })
+        .collect();
+    group_placed(&placed, |cur| {
         let joined = cur
             .iter()
-            .map(|w| w.text.trim())
+            .map(|p| p.word.text.trim())
             .filter(|t| !t.is_empty())
             .collect::<Vec<_>>()
             .join(joiner);
-        let text = tidy_punctuation(&joined).trim().to_string();
+        tidy_punctuation(&joined)
+    })
+}
+
+/// `group_words_into_segments` for a transcript in `language`: scripts written
+/// without spaces between words (Japanese, Chinese, Thai, Lao, Khmer, Burmese)
+/// take the spacing of the provider's display `transcript` when every word
+/// matches it in order, and otherwise only a space between two Latin words
+/// ("GitHub Actions"). Every other language is joined with spaces.
+/// `groupWordsForLanguage` in packages/transcribe/src/chunking.ts.
+pub fn group_words_for_language(
+    words: &[TimedWord],
+    language: Option<&str>,
+    transcript: Option<&str>,
+) -> Vec<RelativeSegment> {
+    if !is_unspaced_language(language) {
+        return group_words_into_segments(words, " ");
+    }
+    let aligned = transcript.and_then(|t| words_with_transcript_spacing(words, t));
+    let placed: Vec<Placed> = match &aligned {
+        Some(a) => a
+            .iter()
+            .map(|(word, before)| Placed {
+                word,
+                before: Some(before.as_str()),
+            })
+            .collect(),
+        None => words
+            .iter()
+            .map(|word| Placed { word, before: None })
+            .collect(),
+    };
+    group_placed(&placed, |cur| {
+        let mut out = String::new();
+        for (i, p) in cur.iter().enumerate() {
+            if i > 0 {
+                out.push_str(unspaced_separator(cur[i - 1], p));
+            }
+            out.push_str(&p.word.text);
+        }
+        out
+    })
+}
+
+/// A word and, when the display transcript gave it, the whitespace before it.
+struct Placed<'w> {
+    word: &'w TimedWord,
+    before: Option<&'w str>,
+}
+
+fn group_placed<'w>(
+    words: &[Placed<'w>],
+    join: impl Fn(&[&Placed<'w>]) -> String,
+) -> Vec<RelativeSegment> {
+    let mut segs = Vec::new();
+    let mut cur: Vec<&Placed<'w>> = Vec::new();
+    let mut segment_end = 0.0_f64;
+    let flush = |cur: &mut Vec<&Placed<'w>>, segment_end: f64, segs: &mut Vec<RelativeSegment>| {
+        if cur.is_empty() {
+            return;
+        }
+        let text = join(cur).trim().to_string();
         if !text.is_empty() {
-            let first = cur[0];
-            let last = cur[cur.len() - 1];
             segs.push(RelativeSegment {
-                start: first.start,
-                end: last.end.max(first.start),
+                start: cur[0].word.start,
+                end: segment_end,
                 text,
             });
         }
         cur.clear();
     };
-    for w in words {
+    for p in words {
+        let w = p.word;
         if w.text.trim().is_empty() {
             continue;
         }
-        if let Some(last) = cur.last() {
-            if w.start - last.end > SEGMENT_GAP_SEC || w.end - cur[0].start > SEGMENT_MAX_SEC {
-                flush(&mut cur, &mut segs);
-            }
+        if !cur.is_empty()
+            && (w.start - segment_end > SEGMENT_GAP_SEC
+                || w.end - cur[0].word.start > SEGMENT_MAX_SEC)
+        {
+            flush(&mut cur, segment_end, &mut segs);
         }
-        cur.push(w);
-        if ends_sentence(w.text.trim()) && w.end - cur[0].start >= 3.0 {
-            flush(&mut cur, &mut segs);
+        // Overlapping word timestamps can end out of order.
+        let word_end = w.start.max(w.end);
+        segment_end = if cur.is_empty() {
+            word_end
+        } else {
+            segment_end.max(word_end)
+        };
+        cur.push(p);
+        if ends_sentence(w.text.trim()) && w.end - cur[0].word.start >= 3.0 {
+            flush(&mut cur, segment_end, &mut segs);
         }
     }
-    flush(&mut cur, &mut segs);
+    flush(&mut cur, segment_end, &mut segs);
     segs
+}
+
+/// ISO 639-1 or 639-3 tags of scripts written without spaces, with or without
+/// a region or script subtag (`UNSPACED_LANGUAGE` in chunking.ts).
+fn is_unspaced_language(language: Option<&str>) -> bool {
+    let tag = language.unwrap_or("").trim().to_ascii_lowercase();
+    let base = tag.split(['-', '_']).next().unwrap_or("");
+    matches!(
+        base,
+        "ja" | "jpn"
+            | "zh"
+            | "zho"
+            | "chi"
+            | "cmn"
+            | "yue"
+            | "th"
+            | "tha"
+            | "lo"
+            | "lao"
+            | "km"
+            | "khm"
+            | "my"
+            | "mya"
+            | "bur"
+    )
+}
+
+/// The words with the whitespace the display transcript puts before each, or
+/// None when a word does not match the transcript in order.
+fn words_with_transcript_spacing(
+    words: &[TimedWord],
+    text: &str,
+) -> Option<Vec<(TimedWord, String)>> {
+    let mut aligned = Vec::new();
+    let mut offset = 0;
+    for word in words {
+        let token = word.text.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let gap = offset;
+        offset += text[offset..].len() - text[offset..].trim_start().len();
+        if !text[offset..].starts_with(token) {
+            return None;
+        }
+        aligned.push((
+            TimedWord {
+                start: word.start,
+                end: word.end,
+                text: token.to_string(),
+            },
+            text[gap..offset].to_string(),
+        ));
+        offset += token.len();
+    }
+    text[offset..].trim().is_empty().then_some(aligned)
+}
+
+/// A letter of the Latin script (`\p{Script=Latin}` in chunking.ts, fullwidth
+/// forms included) or an ASCII digit.
+fn is_latin_or_digit(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            '\u{AA}'
+                | '\u{BA}'
+                | '\u{C0}'..='\u{D6}'
+                | '\u{D8}'..='\u{F6}'
+                | '\u{F8}'..='\u{2AF}'
+                | '\u{1E00}'..='\u{1EFF}'
+                | '\u{2C60}'..='\u{2C7F}'
+                | '\u{A720}'..='\u{A7FF}'
+                | '\u{AB30}'..='\u{AB64}'
+                | '\u{FF21}'..='\u{FF3A}'
+                | '\u{FF41}'..='\u{FF5A}'
+        )
+}
+
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{300}'..='\u{36F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
+/// The separator between two words in an unspaced script (`unspacedSeparator`):
+/// the transcript's own, else nothing between single letters or digits
+/// ("80%"), a space between two Latin words, and nothing otherwise.
+fn unspaced_separator<'w>(previous: &Placed<'_>, next: &Placed<'w>) -> &'w str {
+    if let Some(before) = next.before {
+        return before;
+    }
+    let single = |t: &str| {
+        let mut chars = t.chars();
+        chars.next().is_some_and(is_latin_or_digit) && chars.next().is_none()
+    };
+    let (prev, next) = (previous.word.text.as_str(), next.word.text.as_str());
+    if single(prev) && single(next) {
+        return "";
+    }
+    let ends_latin = prev
+        .trim_end_matches([',', '.', ';', ':', '!', '?'])
+        .trim_end_matches(is_combining_mark)
+        .chars()
+        .next_back()
+        .is_some_and(is_latin_or_digit);
+    let starts_latin = next.chars().next().is_some_and(is_latin_or_digit);
+    if ends_latin && starts_latin {
+        " "
+    } else {
+        ""
+    }
 }
 
 #[cfg(test)]
@@ -672,6 +1013,46 @@ mod tests {
         assert_eq!(texts, vec!["This is fine.", "Then,", "later"]);
     }
 
+    fn word(start: f64, end: f64, text: &str) -> TimedWord {
+        TimedWord {
+            start,
+            end,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn word_group_preserves_the_furthest_end() {
+        let words = [word(0.0, 2.4, "Save"), word(0.5, 0.8, "it")];
+        let segments = to_timeline(group_words_into_segments(&words, " "));
+
+        assert_eq!(
+            segments,
+            vec![Segment {
+                start_ms: 0,
+                end_ms: 2400,
+                text: "Save it".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn word_groups_split_at_real_pauses() {
+        let words = [
+            word(0.0, 2.4, "Save"),
+            word(0.5, 0.8, "it"),
+            word(2.6, 2.8, "now"),
+            word(4.0, 4.2, "Done"),
+        ];
+        let segments = group_words_into_segments(&words, " ");
+
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].text, "Save it now");
+        assert_eq!(segments[0].end, 2.8);
+        assert_eq!(segments[1].text, "Done");
+        assert_eq!(segments[1].start, 4.0);
+    }
+
     fn rel(start: f64, end: f64, text: &str) -> RelativeSegment {
         RelativeSegment {
             start,
@@ -773,6 +1154,15 @@ mod tests {
             "「終わり。」",
             "『終わり。』",
             "（終わり。）",
+            "ठीक है\u{0964}",
+            "नमस्ते\u{0965}",
+            "كيف حالك\u{061F}",
+            "ٹھیک ہے\u{06D4}",
+            "Ավարտ\u{0589}",
+            "ተፈጸመ\u{1362}",
+            "እንዴት\u{1367}",
+            "ပြီးပြီ\u{104B}",
+            "ចប់\u{17D4}",
         ];
         let missed: Vec<&str> = ends
             .into_iter()
@@ -829,5 +1219,326 @@ mod tests {
             joined(&["Note", ":", "done", ";", "next"]),
             "Note: done; next"
         );
+    }
+
+    // The same cases as groupWordsForLanguage in packages/transcribe/test/chunking.test.ts.
+    fn timed(texts: &[&str]) -> Vec<TimedWord> {
+        let step = 1.0 / texts.len() as f64;
+        texts
+            .iter()
+            .enumerate()
+            .map(|(i, t)| TimedWord {
+                start: i as f64 * step,
+                end: (i + 1) as f64 * step,
+                text: (*t).into(),
+            })
+            .collect()
+    }
+
+    fn for_language(texts: &[&str], language: &str, transcript: Option<&str>) -> String {
+        let segs = group_words_for_language(&timed(texts), Some(language), transcript);
+        assert_eq!(segs.len(), 1, "{segs:?}");
+        segs[0].text.clone()
+    }
+
+    #[test]
+    fn unspaced_scripts_join_words_without_spaces() {
+        for (language, first, second, expected) in [
+            ("ja-JP", "画面を", "開く", "画面を開く"),
+            ("lo", "ຂອບ", "ໃຈ", "ຂອບໃຈ"),
+            ("khm", "អរ", "គុណ", "អរគុណ"),
+            ("mya", "ကျေးဇူး", "တင်ပါတယ်", "ကျေးဇူးတင်ပါတယ်"),
+            ("th", "ขอบ", "คุณ", "ขอบคุณ"),
+            ("ko-KR", "화면을", "여세요", "화면을 여세요"),
+            ("und", "read", "on", "read on"),
+            ("en", "Hello", "world", "Hello world"),
+        ] {
+            assert_eq!(
+                for_language(&[first, second], language, None),
+                expected,
+                "{language}"
+            );
+        }
+    }
+
+    #[test]
+    fn unspaced_scripts_keep_spaces_between_latin_words_and_none_inside_numbers() {
+        assert_eq!(
+            for_language(&["GitHub", "Actions", "を", "使う"], "ja", None),
+            "GitHub Actionsを使う"
+        );
+        assert_eq!(
+            for_language(&["省", "下", "8", "0", "%"], "zh", None),
+            "省下80%"
+        );
+    }
+
+    #[test]
+    fn unspaced_scripts_take_the_transcript_spacing_only_when_every_word_matches() {
+        assert_eq!(
+            for_language(
+                &["GitHub", "Actions", "を", "使う"],
+                "ja",
+                Some("GitHub Actions を使う")
+            ),
+            "GitHub Actions を使う"
+        );
+        for language in ["ZH_hant", "cmn", "yue"] {
+            assert_eq!(
+                for_language(&["省", "下", "8", "0", "%"], language, Some("省 下80%额外")),
+                "省下80%"
+            );
+        }
+    }
+
+    #[test]
+    fn unspaced_scripts_still_break_at_a_sentence_end() {
+        let words = vec![
+            TimedWord {
+                start: 0.1,
+                end: 1.1,
+                text: "まだ".into(),
+            },
+            TimedWord {
+                start: 1.1,
+                end: 3.2,
+                text: "です。".into(),
+            },
+            TimedWord {
+                start: 3.3,
+                end: 3.8,
+                text: "次".into(),
+            },
+        ];
+        let texts: Vec<String> = group_words_for_language(&words, Some("ja-JP"), None)
+            .into_iter()
+            .map(|s| s.text)
+            .collect();
+        assert_eq!(texts, vec!["まだです。", "次"]);
+    }
+}
+
+#[cfg(test)]
+mod overlap_tests {
+    use super::*;
+
+    fn plans() -> Vec<ChunkPlan> {
+        plan_chunks(
+            &[],
+            400.0,
+            &ChunkPlanOptions {
+                target_sec: 130.0,
+                max_sec: 180.0,
+                overlap_sec: 2.5,
+                min_sec: 15.0,
+            },
+        )
+    }
+
+    fn merge(plans: &[ChunkPlan], words: &[Vec<(&str, f64)>]) -> Vec<TimedToken> {
+        let tokens: Vec<Vec<String>> = words
+            .iter()
+            .map(|w| w.iter().map(|(s, _)| s.to_string()).collect())
+            .collect();
+        let times: Vec<Vec<f64>> = plans
+            .iter()
+            .zip(words)
+            .map(|(p, w)| w.iter().map(|(_, t)| t - p.extract_start_sec).collect())
+            .collect();
+        let pieces: Vec<_> = plans
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ChunkTokenResult {
+                plan: *p,
+                tokens: &tokens[i],
+                timestamps: &times[i],
+            })
+            .collect();
+        merge_chunk_tokens(&pieces)
+    }
+
+    fn text(tokens: &[TimedToken]) -> String {
+        tokens
+            .iter()
+            .map(|(s, _)| s.as_str())
+            .collect::<String>()
+            .trim()
+            .into()
+    }
+
+    #[test]
+    fn repeated_words_are_not_blindly_deduplicated() {
+        let p = plans();
+        let out = merge(
+            &p[..2],
+            &[
+                vec![(" yes", 129.8), (" yes", 130.2), (" now", 130.5)],
+                vec![(" yes", 129.82), (" yes", 130.22), (" now", 130.52)],
+            ],
+        );
+        assert_eq!(text(&out), "yes yes now");
+        assert!(out.windows(2).all(|w| w[0].1 <= w[1].1));
+    }
+
+    #[test]
+    fn subwords_and_punctuation_stay_in_decoder_order_despite_drift() {
+        let p = plans();
+        let out = merge(
+            &p[..2],
+            &[
+                vec![
+                    (" Click", 129.5),
+                    (" Sav", 130.02),
+                    ("e", 130.03),
+                    (" now", 130.5),
+                    ("!", 130.6),
+                ],
+                vec![
+                    (" Click", 129.5),
+                    (" Sav", 129.98),
+                    ("e", 129.99),
+                    (" now", 130.5),
+                    ("!", 130.6),
+                ],
+            ],
+        );
+        assert_eq!(text(&out), "Click Save now!");
+        assert!(out.windows(2).all(|w| w[0].1 <= w[1].1));
+    }
+
+    #[test]
+    fn three_chunks_reconcile_each_boundary() {
+        let p = plans();
+        let out = merge(
+            &p,
+            &[
+                vec![(" Click", 129.5), (" Save", 130.02), (" now", 130.5)],
+                vec![
+                    (" Click", 129.5),
+                    (" Save", 129.98),
+                    (" now", 130.5),
+                    (" Then", 259.5),
+                    (" stop", 259.98),
+                    (" here", 260.5),
+                ],
+                vec![(" Then", 259.5), (" stop", 260.02), (" here", 260.5)],
+            ],
+        );
+        assert_eq!(text(&out), "Click Save now Then stop here");
+    }
+
+    #[test]
+    fn unrelated_or_distant_tokens_fall_back_to_owned_intervals() {
+        let p = plans();
+        for right in [" different", " same"] {
+            let out = merge(
+                &p[..2],
+                &[
+                    vec![(" same", 129.1), (" padding", 130.9)],
+                    vec![(" padding", 129.1), (right, 130.9)],
+                ],
+            );
+            assert_eq!(text(&out), format!("same{right}"));
+        }
+    }
+
+    #[test]
+    fn missing_chunk_and_nonoverlapping_audio_cannot_match() {
+        let mut p = plans();
+        let words = [
+            vec![(" left", 129.5), (" seam", 130.02), (" tail", 130.5)],
+            vec![(" left", 129.5), (" seam", 129.98), (" tail", 130.5)],
+        ];
+        p[1].index = 2;
+        assert_eq!(text(&merge(&p[..2], &words)), "left tail");
+        // Remove actual shared audio, without changing the ownership cut.
+        p[1].index = 1;
+        p[0].extract_dur_sec = 130.0;
+        p[1].extract_start_sec = 130.0;
+        assert_eq!(text(&merge(&p[..2], &words)), "left tail");
+    }
+
+    #[test]
+    fn missing_piece_does_not_recover_tokens_from_its_neighbors_padding() {
+        let p = plans();
+        assert_eq!(
+            text(&merge(
+                &[p[0], p[2]],
+                &[
+                    vec![(" before", 129.0), (" lost", 130.02)],
+                    vec![(" lost", 259.98), (" after", 261.0)],
+                ]
+            )),
+            "before after"
+        );
+    }
+
+    #[test]
+    fn alignment_candidates_are_bounded_even_for_dense_decoder_output() {
+        let tokens: Vec<_> = (0..2000)
+            .map(|i| (format!(" w{i}"), 128.0 + i as f64 / 500.0))
+            .collect();
+        let shared = shared_tokens(&tokens, 127.5, 132.5, 130.0);
+        assert_eq!(shared.len(), MAX_ALIGN_TOKENS);
+        assert!(shared.iter().any(|i| tokens[*i].1 == 130.0));
+        let p = plans();
+        let words: Vec<_> = tokens.iter().map(|(s, t)| (s.as_str(), *t)).collect();
+        let out = merge(&p[..2], &[words.clone(), words]);
+        assert_eq!(out, tokens);
+    }
+
+    #[test]
+    fn punctuation_alone_does_not_justify_a_seam() {
+        let p = plans();
+        assert_eq!(
+            text(&merge(
+                &p[..2],
+                &[
+                    vec![(" before", 129.5), (".", 130.02)],
+                    vec![(".", 129.98), (" after", 130.5)],
+                ]
+            )),
+            "before after"
+        );
+    }
+
+    #[test]
+    fn single_piece_retains_the_existing_core_timestamp_policy() {
+        let p = plan_chunks(
+            &[],
+            1.0,
+            &ChunkPlanOptions {
+                target_sec: 130.0,
+                max_sec: 180.0,
+                overlap_sec: 2.5,
+                min_sec: 15.0,
+            },
+        );
+        let tokens = vec![" head".to_string(), " tail".to_string()];
+        let times = vec![-0.01, 1.01];
+        assert_eq!(
+            merge_chunk_tokens(&[ChunkTokenResult {
+                plan: p[0],
+                tokens: &tokens,
+                timestamps: &times,
+            }]),
+            tokens_in_core(&p[0], &tokens, &times)
+        );
+    }
+
+    #[test]
+    fn empty_and_invalid_token_times_are_not_alignment_evidence() {
+        let p = plans();
+        assert!(merge_chunk_tokens(&[]).is_empty());
+        let out = merge(
+            &p[..2],
+            &[
+                vec![(" before", 129.0), (" invalid", f64::NAN)],
+                vec![(" after", 131.0), (" invalid", f64::INFINITY)],
+            ],
+        );
+        assert_eq!(text(&out), "before after");
+        let out = merge(&p[..2], &[vec![], vec![(" after", 131.0)]]);
+        assert_eq!(text(&out), "after");
     }
 }

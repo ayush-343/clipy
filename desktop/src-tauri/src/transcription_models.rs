@@ -37,6 +37,13 @@
 //! the default is remembered like the Mac's Remove model. There is no setup
 //! step for it on Windows: the download starts about 90 s after launch.
 //!
+//! Linux: the same section and the same sherpa-onnx CPU models as Windows,
+//! listed and recommended the same way (by the user's locale), with no
+//! Neural Engine and no whisper.cpp. There is no built-in engine, so the
+//! built-in choice (`apple`) means no on-device model: Dictate needs a
+//! downloaded one. Models download only when the user asks: the automatic
+//! download is the official app's (`model_auto_download::supported_on`).
+//!
 //! Apple Speech still runs live during every take. When a model is chosen,
 //! the sealed recording's audio is transcribed again with it after Stop and
 //! its text replaces Apple's; if the model fails, Apple's transcript stays.
@@ -63,8 +70,8 @@ pub(crate) const EVENT_AUTO: &str = "transcription-model-auto";
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TranscriptionSettingsDto {
-    /// False where only the built-in engine exists (everything but macOS
-    /// and Windows).
+    /// False where only the built-in engine exists (everything but macOS,
+    /// Windows and Linux).
     supported: bool,
     /// `apple` or a model id.
     engine: String,
@@ -246,13 +253,57 @@ pub fn delete_transcription_model(
     Ok(imp::settings(&app))
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-pub(crate) use imp::{chosen_model, transcribe, ChosenModel};
+/// Whether a model is downloading (from Settings, setup or the automatic
+/// download). The updater waits for it rather than restart under it.
+#[allow(dead_code)]
+pub(crate) fn download_in_progress() -> bool {
+    imp::download_in_progress()
+}
 
-/// Windows has no Neural Engine, so no FluidAudio model exists there. An
-/// enum with no values keeps the shared code below free of `cfg`s: every
-/// match on it is empty and every `parse` is `None`.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub(crate) use imp::{chosen_model, prewarm, set_idle_unload, transcribe, ChosenModel};
+/// Read by the official app's Clipy transcription default only.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[allow(unused_imports)]
+pub(crate) use imp::model_chosen_by_user;
+
+/// Windows and Linux have no Neural Engine, so no FluidAudio model exists
+/// there. An enum with no values keeps the shared code below free of `cfg`s:
+/// every match on it is empty and every `parse` is `None`.
+/// This PC's hardware, for the low-end rule (`transcription_choice::
+/// low_end`): read once per launch.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub(crate) mod pc {
+    use crate::transcription_choice::{self as choice, Hardware};
+
+    pub(crate) fn hardware() -> Hardware {
+        static HARDWARE: std::sync::OnceLock<Hardware> = std::sync::OnceLock::new();
+        *HARDWARE.get_or_init(|| {
+            let hardware = Hardware {
+                memory_mb: crate::recording_health::total_memory_bytes().map(|bytes| bytes / (1024 * 1024)),
+                logical_cpus: std::thread::available_parallelism()
+                    .ok()
+                    .map(|cpus| u32::try_from(cpus.get()).unwrap_or(u32::MAX)),
+            };
+            tracing::info!(
+                memory_mb = hardware.memory_mb,
+                logical_cpus = hardware.logical_cpus,
+                low_end = choice::low_end(hardware),
+                "speech hardware"
+            );
+            hardware
+        })
+    }
+
+    /// Too slow to run speech-to-text on the CPU without slowing the user
+    /// down: Clipy cloud is the default and the 482 MB model is never the
+    /// recommended one.
+    pub(crate) fn low_end() -> bool {
+        choice::low_end(hardware())
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 mod no_ane {
     use std::sync::atomic::AtomicBool;
 
@@ -307,6 +358,10 @@ mod no_ane {
     ) -> Result<Transcript, String> {
         match model {}
     }
+    pub(crate) fn prewarm<T>(model: AneModel, _: &[T]) {
+        match model {}
+    }
+    pub(crate) fn set_idle_unload(_: Option<std::time::Duration>) {}
     pub(crate) fn download(
         model: AneModel,
         _: &mut (dyn FnMut(f64) + Send),
@@ -316,7 +371,7 @@ mod no_ane {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod imp {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -328,7 +383,7 @@ mod imp {
     use tauri_plugin_store::StoreExt;
     use tokio::sync::watch;
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     use super::no_ane::{self as ane, AneModel};
     use super::{
         AutoDownloadDto, AutoModelDto, ModelDto, ProgressDto, TranscriptionSettingsDto, EVENT_AUTO,
@@ -526,13 +581,15 @@ mod imp {
         choice::recommended(engines(), mac_language()).and_then(ChosenModel::parse)
     }
 
-    /// The model Windows Settings recommends, by the PC's language
-    /// (`transcription_choice::recommended_windows`), the one that downloads
-    /// by itself there.
-    #[cfg(target_os = "windows")]
+    /// The model Windows Settings recommends, by the PC's language and
+    /// whether it is low-end (`transcription_choice::recommended_windows`),
+    /// the one that downloads by itself there. Linux runs the same CPU
+    /// models, so it recommends the same way, by the user's locale (`LANG`
+    /// and friends).
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     fn recommended_model() -> Option<ChosenModel> {
         let language = crate::local::system_language();
-        ChosenModel::parse(choice::recommended_windows(language.as_deref()))
+        ChosenModel::parse(choice::recommended_windows(language.as_deref(), super::pc::low_end()))
     }
 
     /// The model ids Settings lists, in order (`transcription_choice`).
@@ -543,10 +600,10 @@ mod imp {
         choice::listed(engines(), mac_language(), in_use)
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     fn listed(in_use: Option<&str>) -> Vec<String> {
         let language = crate::local::system_language();
-        choice::listed_windows(language.as_deref(), in_use)
+        choice::listed_windows(language.as_deref(), super::pc::low_end(), in_use)
     }
 
     pub(super) fn parse_engine(value: &str) -> Option<Option<ChosenModel>> {
@@ -569,6 +626,13 @@ mod imp {
     /// A chosen model that is no longer installed reads as Apple Speech.
     pub(crate) fn chosen_model<R: Runtime>(app: &AppHandle<R>) -> Option<ChosenModel> {
         stored_engine(app).filter(|model| model.installed())
+    }
+
+    /// Whether the model in use is one the user picked, rather than one the
+    /// automatic download selected by itself.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn model_chosen_by_user<R: Runtime>(app: &AppHandle<R>) -> bool {
+        chosen_model(app).is_some() && !load_record(app).auto_selected
     }
 
     pub(super) fn settings(app: &AppHandle) -> TranscriptionSettingsDto {
@@ -622,12 +686,42 @@ mod imp {
         Ok(())
     }
 
+    /// Starts loading `model` so the transcription that follows (a take
+    /// being spoken now) skips the load. Returns at once. A Neural Engine
+    /// model unloads after a few idle minutes, so this also loads it, its
+    /// keyword spotter and the boosting session for the saved dictionary.
+    pub(crate) fn prewarm(model: ChosenModel, words: &[String]) {
+        match model {
+            ChosenModel::Sherpa(model) => stt::prewarm_local(model, None, words),
+            #[allow(unreachable_patterns)]
+            ChosenModel::Ane(model) => ane::prewarm(model, &ane_boost_terms()),
+        }
+    }
+
+    /// How long a loaded model stays after its last use, for both engines
+    /// (sherpa-onnx and whisper.cpp here, FluidAudio on the Neural Engine);
+    /// `None` keeps it until the app quits. `model_keep_warm` decides.
+    pub(crate) fn set_idle_unload(after: Option<Duration>) {
+        stt::set_idle_unload(after);
+        ane::set_idle_unload(after);
+    }
+
+    /// Boosting terms for Parakeet on the Neural Engine: the saved
+    /// dictionary only. The boosting session is rebuilt whenever its terms
+    /// change, so a take's names from the screen would rebuild it on almost
+    /// every take, and that rebuild held some pastes for over ten seconds.
+    /// Screen names still reach every transcript through the spelling pass.
+    fn ane_boost_terms() -> Vec<crate::transcription_dictionary::rules::BoostTerm> {
+        crate::transcription_dictionary::boost_terms(
+            &crate::transcription_dictionary::saved_prompt_words(),
+        )
+    }
+
     /// Transcribes 16 kHz mono samples with `model`. Blocking; call it from
     /// the processing thread. `words` are the take's dictionary words
     /// (`transcription_dictionary::prompt_words`): `english-words` gets them
-    /// as hotwords, Parakeet English on the Neural Engine as vocabulary
-    /// boosting terms (with the saved "sounds like" spellings as aliases,
-    /// `transcription_dictionary::boost_terms`), the others ignore them, and
+    /// as hotwords, the others ignore them (Parakeet English on the Neural
+    /// Engine boosts the saved dictionary instead, `ane_boost_terms`), and
     /// every model's transcript still gets the spelling pass afterwards.
     /// When the engine was given the words, a word it repeats three or more
     /// times in a row is collapsed to one first (boosting can write a listed
@@ -646,11 +740,20 @@ mod imp {
                 } else {
                     Vec::new()
                 };
-                (transcribe_sherpa(model, pcm, cancel, words)?, boosted)
+                let started = Instant::now();
+                let transcript = transcribe_sherpa(model, pcm, cancel, words)?;
+                // Mostly the load when the model was not kept loaded.
+                tracing::info!(
+                    model = model.as_str(),
+                    audio_ms = (pcm.len() as u64 * 1000) / stt::SAMPLE_RATE as u64,
+                    total_ms = started.elapsed().as_millis() as u64,
+                    "local model transcribed a take"
+                );
+                (transcript, boosted)
             }
             // The Swift side polls `cancel` itself.
             ChosenModel::Ane(model) => {
-                let terms = crate::transcription_dictionary::boost_terms(words);
+                let terms = ane_boost_terms();
                 let boosted = if model.boosts_dictionary() && ane::boost_installed() {
                     terms.iter().map(|term| term.text.clone()).collect()
                 } else {
@@ -733,6 +836,10 @@ mod imp {
 
     static JOBS: parking_lot::Mutex<BTreeMap<&'static str, Arc<Job>>> =
         parking_lot::const_mutex(BTreeMap::new());
+
+    pub(super) fn download_in_progress() -> bool {
+        !JOBS.lock().is_empty()
+    }
 
     pub(super) fn cancel(model: &str) {
         let Some(model) = ChosenModel::parse(model) else {
@@ -841,6 +948,14 @@ mod imp {
                 GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
             };
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+        }
+        #[cfg(target_os = "linux")]
+        // SAFETY: Category 8 — FFI contract. On Linux the nice value is per
+        // thread, and this tid is the calling thread, this download's own,
+        // which never needs its priority back; the result is ignored (the
+        // download still works at normal priority).
+        unsafe {
+            let _ = libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, 10);
         }
     }
 
@@ -1167,7 +1282,8 @@ mod imp {
 
     /// Free space on the volume the models go to: the user's Library on
     /// macOS (both model folders), `%LOCALAPPDATA%` on Windows (where
-    /// `clipy_local_stt::default_model_dir` puts them).
+    /// `clipy_local_stt::default_model_dir` puts them), the home folder on
+    /// Linux.
     fn free_bytes() -> Option<u64> {
         #[cfg(target_os = "windows")]
         let base = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
@@ -1288,6 +1404,11 @@ mod imp {
         // Start the network path monitor now, so the first decision has
         // macOS's answer.
         let _ = network();
+        // Each launch gets fresh attempts: a run of failures (a flaky
+        // network, a hotspot) must not stop it for good.
+        if load_record(&app).failures > 0 {
+            update_record(&app, |record| record.failures = 0);
+        }
         tauri::async_runtime::spawn(auto_loop(app));
     }
 
@@ -1425,7 +1546,7 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 mod imp {
     use tauri::AppHandle;
 
@@ -1440,17 +1561,30 @@ mod imp {
     }
 
     pub(super) fn set_engine(_app: &AppHandle, _engine: &str) -> Result<(), String> {
-        Err("Downloadable transcription models are available on Mac only for now.".into())
+        Err(
+            "Downloadable transcription models are available on macOS, Windows and Linux only."
+                .into(),
+        )
     }
 
     pub(super) async fn download(_app: AppHandle, _model: String) -> Result<(), String> {
-        Err("Downloadable transcription models are available on Mac only for now.".into())
+        Err(
+            "Downloadable transcription models are available on macOS, Windows and Linux only."
+                .into(),
+        )
     }
 
     pub(super) fn cancel(_model: &str) {}
 
+    pub(super) fn download_in_progress() -> bool {
+        false
+    }
+
     pub(super) fn remove(_app: &AppHandle, _model: &str) -> Result<(), String> {
-        Err("Downloadable transcription models are available on Mac only for now.".into())
+        Err(
+            "Downloadable transcription models are available on macOS, Windows and Linux only."
+                .into(),
+        )
     }
 
     pub(super) fn auto_status(_app: &AppHandle) -> AutoDownloadDto {

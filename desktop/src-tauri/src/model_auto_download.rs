@@ -20,22 +20,24 @@ use std::time::Duration;
 /// Free disk space needed, as a multiple of the download size: the
 /// archives, the unpacked files and Core ML's compiled copy, with room left.
 pub const DISK_MULTIPLE: u64 = 3;
-/// Failed automatic attempts, counted across launches, before it stops
-/// trying by itself. Settings still offers Download.
+/// Failed automatic attempts before it stops trying by itself until the
+/// next launch. Settings still offers Download.
 pub const MAX_FAILURES: u32 = 5;
 /// How long after launch an existing user's download may start, so it does
 /// not compete with the app starting up or with a recording made right away.
 pub const LAUNCH_IDLE: Duration = Duration::from_secs(90);
 /// How often a waiting download looks again (recording over, back on Wi-Fi,
-/// space freed).
-pub const RECHECK: Duration = Duration::from_secs(60);
+/// space freed). Short, so a paused download picks up soon after.
+pub const RECHECK: Duration = Duration::from_secs(15);
 
 /// The platforms (`std::env::consts::OS`) where the default model downloads
 /// by itself in the official app: macOS since 2026-11-30, and Windows the
 /// same day (Parakeet English 0.6B on an English PC, Whisper base otherwise;
-/// `recommended_model` in `transcription_models.rs`). Windows has no network
-/// cost reading yet, and an unknown network counts as normal.
-pub const PLATFORMS: &[&str] = &["macos", "windows"];
+/// `recommended_model` in `transcription_models.rs`), and Linux, which
+/// recommends the same CPU models as Windows. Windows and Linux have no
+/// network cost reading yet, and an unknown network counts as normal. Clipy
+/// Local never downloads by itself, on any of them ([`supported_on`]).
+pub const PLATFORMS: &[&str] = &["macos", "windows", "linux"];
 
 /// Whether the default model downloads by itself on `os`: the official app
 /// (not Clipy Local, whose settings and export stay as they are) on a
@@ -333,7 +335,9 @@ mod tests {
         assert!(!supported_on("macos", false), "Clipy Local");
         assert!(supported_on("windows", true));
         assert!(!supported_on("windows", false), "Clipy Local");
-        assert!(!supported_on("linux", true));
+        assert!(supported_on("linux", true));
+        assert!(!supported_on("linux", false), "Clipy Local");
+        assert!(!supported_on("freebsd", true));
     }
 
     const GB: u64 = 1_000_000_000;

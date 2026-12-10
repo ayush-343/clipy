@@ -1,4 +1,5 @@
 import { displayContaining } from "../lib/areaSelectGeometry";
+import { formatRecordingBytes } from "../lib/byteSize";
 import {
   displayLayoutKey,
   fallbackSourceForTab,
@@ -7,6 +8,7 @@ import {
 } from "../lib/captureSelection";
 import { cancelWindowPicker, pickWindowInteractively } from "../lib/windowPicker";
 import { SelectDesktopSheet } from "../components/recorder/SelectDesktopSheet";
+import { UploadToClipy } from "../components/UploadToClipy";
 import { DEFAULT_CAMERA_LOOK } from "../lib/cameraLook";
 import { normalizeWebcamAppearance } from "../lib/cameraView";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
@@ -17,13 +19,17 @@ import { LazyStore } from "@tauri-apps/plugin-store";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { focusReArmsHighlight, shouldShowSourceHighlight } from "../lib/sourceHighlight";
 import {
+  audioSetupSignature,
+  decidePreStartMic,
   disconnectedMicDeviceId,
   resolveAudioOptions,
+  type PreStartMicDecision,
 } from "../lib/micSelection";
 import {
   cancelRecording,
   checkForUpdates,
   checkDesktopPermissions,
+  type PermissionStatus,
   probeScreenCapture,
   describeStartError,
   discardRecoverableRecording,
@@ -32,6 +38,7 @@ import {
   type EntitlementDto,
   getRecordingGate,
   getReadyUpdate,
+  getUpdatePromptSnoozedUntil,
   getRecordingSettings,
   getRecordingState,
   getWebcamBubbleState,
@@ -64,6 +71,7 @@ import {
   onUploadProgress,
   requestCameraPermission,
   restartToApplyUpdate,
+  snoozeUpdatePrompt,
   retryRecoverableRecording,
   setPopoverHeight,
   setRecordingControlsLayout,
@@ -117,7 +125,7 @@ import {
 } from "../lib/bridge";
 import { preferredWebcamDeviceId } from "../lib/webcamDevices";
 import { DEFAULT_WEBCAM_SHAPE, DEFAULT_WEBCAM_SIZE } from "../lib/webcamAppearance";
-import { deviceName, isMacOS, isWindows } from "../lib/platform";
+import { byPlatform, deviceName, isLinux, isMacOS, isWindows, usesCtrlShortcuts } from "../lib/platform";
 import { applyRecorderGlass, clearRecorderGlass, recorderLook, setRecorderLookAttribute } from "../lib/recorderLook";
 import { ClipyWordmark } from "../components/ClipyWordmark";
 import ProGateCard from "./ProGateCard";
@@ -126,13 +134,13 @@ import { nativeCameraId, type CameraDevice } from "../lib/windowsCamera";
 import { WhatsNewCard } from "../components/WhatsNewCard";
 import { ModelDownloadNotice } from "../components/ModelDownloadNotice";
 import { MeetingOfferBanner } from "../components/MeetingOfferBanner";
-import { captureScreenshot, getRecorderShortcuts, onScreenshotFinished, onScreenshotShortcut, revealScreenshot, SCREENSHOT_EDITOR_BUSY, offerOnboardingWindow, showNotesWindow, showOnboardingWindow, showScreenshotPanel, showSettingsWindow, updateScreenshotEditor, type ScreenshotDto, type ScreenshotModeDto } from "../lib/bridge";
+import { captureScreenshot, getRecorderShortcuts, onScreenshotFinished, onScreenshotShortcut, revealScreenshot, SCREENSHOT_EDITOR_BUSY, offerOnboardingWindow, showNotesWindow, showOnboardingWindow, showScreenshotPanel, showLocalLibrary, showSettingsWindow, updateScreenshotEditor, type ScreenshotDto, type ScreenshotModeDto } from "../lib/bridge";
 import { hotkeyKeycaps } from "../lib/hotkey";
 import { recoveryErrorMessage } from "../lib/recoveryError";
 import { EffectsSheet } from "../components/recorder/EffectsSheet";
 import LocalModePanel from "../components/LocalModePanel";
 import { TranscribePanel } from "../components/TranscribePanel";
-import { SettingsSheet, type SettingsTab, type UpdateCheckView } from "../components/recorder/SettingsSheet";
+import type { SettingsTab, UpdateCheckView } from "../components/recorder/SettingsSheet";
 import { showRecorderFromWhatsNew } from "../lib/whatsNew";
 import { useSettingsWindowHost, type SettingsHostProps } from "../components/recorder/settingsRemote";
 import { AccountMenu } from "../components/recorder/AccountMenu";
@@ -140,7 +148,9 @@ import { isWindowOnlyCapture, windowOnlyCameraNote, windowSourceHint, windowSour
 import { useDesktopT, type DesktopT } from "../lib/messages";
 import { Icon, Menu, OnOffPill, PrimaryButton, Row, ScreenHeader, type MenuItem, SectionTitle } from "../components/recorder/ui";
 import { APP_NAME, LOCAL_EDITION, LOCAL_PROJECT_URL } from "../lib/edition";
+import { useMacAppRecordsScreen } from "../lib/olderMacos";
 import { LocalDestination } from "../edition-local/LocalDestination";
+import { LocalPitchBanner } from "../components/LocalPitchBanner";
 
 type ThumbnailMap = Record<string, string | null>;
 type AreaCaptureSource = Extract<CaptureSourceDto, { type: "area" }>;
@@ -162,7 +172,12 @@ function localStageLabel(status: LocalRecordingProgressDto, t: DesktopT): string
     case "recording":
       return t("home.localStage.recording");
     case "transcribing":
-      return isWindows ? t("home.localStage.transcribingWindows") : t("home.localStage.transcribingMac");
+      return byPlatform({
+        mac: t("home.localStage.transcribingMac"),
+        windows: t("home.localStage.transcribingWindows"),
+        // Linux transcribes with the downloaded model, on the machine.
+        linux: t("home.localStage.transcribingOnDevice", { device: deviceName }),
+      });
     case "selecting":
       return t("home.localStage.selecting");
     case "extracting":
@@ -363,6 +378,8 @@ interface Props {
 const RECORDING_NOTES_KEY = "recording_notes";
 const settingsStore = new LazyStore("settings.json");
 const CLIPY_HOME_URL = LOCAL_EDITION ? LOCAL_PROJECT_URL : "https://clipy.online";
+/** Where a Mac below macOS 13 gets the Chrome extension (it records there). */
+const CHROME_EXTENSION_PAGE_URL = "https://clipy.online/chrome-screen-recorder";
 /** How often opening the popover may trigger an update check. */
 /** How long the popover must stay unfocused before the source highlight
  * follows it down. Longer than AppKit's key-window bounce, shorter than a
@@ -398,19 +415,6 @@ function formatElapsed(ms: number | null): string {
   const s = (total % 60).toString().padStart(2, "0");
   return `${m}:${s}`;
 }
-
-function formatBytes(bytes: number | null): string {
-  if (bytes === null || bytes <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB"];
-  let i = 0;
-  let v = bytes;
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024;
-    i += 1;
-  }
-  return `${v.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
-}
-
 
 function formatRecoveryAge(updatedAtMs: number, t: DesktopT): string {
   const minutes = Math.max(1, Math.round((Date.now() - updatedAtMs) / 60_000));
@@ -671,6 +675,7 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
   const [localJob, setLocalJob] = useState<LocalRecordingProgressDto | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const macRecordsScreen = useMacAppRecordsScreen();
   const [sources, setSources] = useState<CaptureSourcesDto | null>(null);
   const [sourcesError, setSourcesError] = useState<string | null>(null);
   const [loadingSources, setLoadingSources] = useState(false);
@@ -707,6 +712,9 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
   });
   const [micChecking] = useState(false);
   const [micCheckError, setMicCheckError] = useState<string | null>(null);
+  const [micPermission, setMicPermission] = useState<PermissionStatus | null>(null);
+  const [micPrompt, setMicPrompt] = useState<Extract<PreStartMicDecision, { kind: "prompt" }> | null>(null);
+  const rememberedNoMicSignatureRef = useRef<string | null>(null);
   const [videoOptions, setVideoOptions] = useState<VideoOptionsDto>({
     maxHeight: 720,
     windowCapture: "window",
@@ -774,7 +782,10 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
   // Background update watch staged a new bundle on disk; a restart applies
   // it. Prompt is idle-gated so it never interrupts a recording flow.
   const [readyUpdateVersion, setReadyUpdateVersion] = useState<string | null>(null);
-  const [updateRestartDismissed, setUpdateRestartDismissed] = useState(false);
+  // "Later" hides the card for a day (unix ms, kept by Rust so it survives
+  // a relaunch). Infinity: an older binary without the snooze command, so
+  // it stays hidden for this session only, as before.
+  const [updateSnoozedUntil, setUpdateSnoozedUntil] = useState<number | null>(null);
   // Server policy says this version is below the supported minimum: the
   // update dialog becomes blocking (no "Later") and recording is refused
   // Rust-side until the update installs.
@@ -783,7 +794,6 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
   // The last "Check for updates" from Settings, for the Settings window: it
   // cannot see the popover's update dialog or toast.
   const [settingsUpdateCheck, setSettingsUpdateCheck] = useState<UpdateCheckView | null>(null);
-  const [settingsOpen, setSettingsOpen] = useState(false);
   const [activePanel, setActivePanel] = useState<PanelKey | null>(null);
   // The Local library sheet only exists in Local AI mode; leaving the mode
   // must not leave an invisible panel hiding the recorder.
@@ -816,7 +826,6 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
       void off.then((fn) => fn());
     };
   }, []);
-  const [settingsTab, setSettingsTab] = useState<SettingsTab>("enhance");
   // The second mode: screenshots. Full screen or a drag-selected area,
   // captured natively on macOS and Windows; copied, saved, and shared when signed in.
   const [captureMode, setCaptureMode] = useState<CaptureMode>("video");
@@ -836,7 +845,7 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
       5000,
     );
     // The annotation window reports its own upload failures.
-    if (shot.uploadError && !fromEditor) setError(t("home.shot.shareFailed", { device: isWindows ? "PC" : "Mac", error: shot.uploadError }));
+    if (shot.uploadError && !fromEditor) setError(t("home.shot.shareFailed", { device: deviceName, error: shot.uploadError }));
   };
   const reportShotRef = useRef(reportShot);
   reportShotRef.current = reportShot;
@@ -923,16 +932,15 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
       )
       .catch(() => {});
   }, [captureMode, activePanel]);
-  const openSettings = (tab: SettingsTab = "enhance") => {
+  // Every Settings entry point opens the full Settings window: the popover
+  // no longer has a compact Settings sheet of its own.
+  // With no tab, an open window keeps the tab it is on and a new one opens
+  // on Enhance. The window asks for fresh app settings when it connects
+  // (`onHello` below), so nothing has to be re-read here.
+  const openSettings = (tab?: SettingsTab) => {
     setActivePanel(null);
     setDesktopChooser(null);
-    setSettingsTab(tab);
-    setSettingsOpen(true);
-    // These were read once at mount, and the AREC viewer can switch
-    // auto-open off from its own window. The panel is hidden rather than
-    // unmounted between recordings, so without this re-read Settings would
-    // show a switch that disagrees with what the app just did.
-    getAppSettings().then(setAppSettings).catch(() => {});
+    void showSettingsWindow(tab ?? null).catch((err) => setError(String(err)));
   };
   // Live mic level for the microphone row while the panel is open: the
   // native check samples for 1.2s and reports levels; loop it while idle.
@@ -1068,7 +1076,23 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
     if (LOCAL_EDITION) return;
     const version = await getReadyUpdate().catch(() => null);
     setReadyUpdateVersion(version);
+    setUpdateSnoozedUntil(await getUpdatePromptSnoozedUntil());
   }, []);
+  // Bring the card back when the snooze runs out while the app stays open.
+  useEffect(() => {
+    if (updateSnoozedUntil === null || !Number.isFinite(updateSnoozedUntil)) return;
+    const wait = updateSnoozedUntil - Date.now();
+    if (wait <= 0) {
+      setUpdateSnoozedUntil(null);
+      return;
+    }
+    // setTimeout overflows past about 24.8 days; a snooze is one day.
+    const timer = window.setTimeout(
+      () => setUpdateSnoozedUntil(null),
+      Math.min(wait, 2_000_000_000),
+    );
+    return () => window.clearTimeout(timer);
+  }, [updateSnoozedUntil]);
   // `audioOptions` is the saved PREFERENCE and is never rewritten because a
   // device is unplugged (Cap keeps its `micName` the same way). This is the
   // value a recording actually uses: the preferred mic when connected, else
@@ -1082,6 +1106,29 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
   useEffect(() => {
     setMicCheckError(null);
   }, [audioOptions.includeMic, audioOptions.micDeviceId]);
+
+  useEffect(() => {
+    if (rememberedNoMicSignatureRef.current === null) return;
+    const currentSignature = audioSetupSignature(audioOptions, audioDevices, micPermission);
+    if (currentSignature !== rememberedNoMicSignatureRef.current) {
+      rememberedNoMicSignatureRef.current = null;
+    }
+  }, [audioOptions, audioDevices, micPermission]);
+
+  useEffect(() => {
+    if (state.phase !== "idle" || !pickerOpen) {
+      setMicPrompt(null);
+    }
+  }, [state.phase, pickerOpen]);
+
+  useEffect(() => {
+    if (!micPrompt) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMicPrompt(null);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [micPrompt]);
 
   useEffect(() => {
     const previousPhase = previousPhaseRef.current;
@@ -1183,7 +1230,12 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
       const message = isPermissionDeniedError(err)
         ? t("home.camera.permissionBubble")
         : isNoCameraAvailableError(err)
-          ? t("home.camera.noCamera")
+          ? byPlatform({
+              mac: t("home.camera.noCamera"),
+              // No MacBook lid to open on a PC or a Linux computer.
+              windows: t("home.camera.noCameraOnDevice"),
+              linux: t("home.camera.noCameraOnDevice"),
+            })
           : t("home.camera.failedToStart", { error: String(err) });
       setWebcamError(message);
     } finally {
@@ -1626,8 +1678,7 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
       pickerOpen &&
       audioOptions.includeMic &&
       !micChecking &&
-      !startingRecording &&
-      !settingsOpen;
+      !startingRecording;
     if (!live) {
       setIdleMicLevel(0);
       return;
@@ -1650,7 +1701,7 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
       void started.then((generation) => (generation === null ? undefined : stopMicMonitor(generation))).catch(() => undefined);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.phase, panelVisible, pickerOpen, audioOptions.includeMic, audioOptions.micDeviceId, micChecking, startingRecording, settingsOpen]);
+  }, [state.phase, panelVisible, pickerOpen, audioOptions.includeMic, audioOptions.micDeviceId, micChecking, startingRecording]);
 
   // Camera on by default: the first time the picker opens for a
   // screen recording, show the bubble unless the user turned it off last time.
@@ -1768,9 +1819,10 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
       .catch(() => {})
       .finally(() => {
         setRecordingSettingsLoaded(true);
-        // Windows has no capture permissions, so setup is complete in the
-        // same render; otherwise the setup window opens before the check.
-        if (isWindows) setPermissionSetupComplete(true);
+        // Windows and Linux have no capture permissions to grant (on Wayland
+        // the desktop asks for each take instead), so setup is complete in
+        // the same render; otherwise the setup window opens before the check.
+        if (!isMacOS) setPermissionSetupComplete(true);
         if (cameraOnlyRef.current) {
           void refreshWebcamDevices(false);
           void listAudioInputDevices().then(setAudioDevices).catch(() => {});
@@ -1840,13 +1892,15 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
     // window is open; the query covers ones staged while it was closed.
     if (!LOCAL_EDITION) onUpdateReady((version) => {
       setReadyUpdateVersion(version);
-      setUpdateRestartDismissed(false);
     }).then((fn) => {
       offUpdateReady = fn;
       getReadyUpdate()
         .then((version) => {
           if (version) setReadyUpdateVersion(version);
         })
+        .catch(() => {});
+      getUpdatePromptSnoozedUntil()
+        .then((until) => setUpdateSnoozedUntil(until))
         .catch(() => {});
     });
 
@@ -2231,7 +2285,6 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
   // the window on its own for the tray toggle and for recording start, so
   // this has to be callable without hiding again.
   const endPanelSession = useCallback(() => {
-    setSettingsOpen(false);
     panelVisibleRef.current = false;
     setPanelVisible(false);
     // A fresh session next time is a user-opened one.
@@ -2380,13 +2433,7 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [panelVisible, startingRecording, state.phase, captureSetupComplete, pickerOpen, gated]);
 
-  const handleConfirmAndStart = async () => {
-    setError(null);
-    setMicCheckError(null);
-    if (!cameraOnlyRef.current && !sourceMatchesTab(pendingSelection, sourceTabRef.current)) {
-      setError(t("home.errors.chooseSource"));
-      return;
-    }
+  const startTakeWithAudio = async (selectedAudio: AudioOptionsDto) => {
     activeRecordingModeRef.current = recordingMode;
     // Closes the auto-open race: `setPickerOpen(false)` below lands while
     // the phase is still `idle` and the panel is still visible, so without
@@ -2398,7 +2445,7 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
     try {
       // Resolved for this recording only; the saved settings keep the
       // preference.
-      const audioForRecording = { ...resolvedAudioOptions(), ...(cameraOnly ? { includeSystemAudio: false } : {}) };
+      const audioForRecording = { ...selectedAudio, ...(cameraOnly ? { includeSystemAudio: false } : {}) };
       if (cameraOnly && !webcamDeviceId) {
         throw new Error(t("home.camera.chooseConnected"));
       }
@@ -2531,6 +2578,42 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
     }
   };
 
+  const handleConfirmAndStart = async () => {
+    setError(null);
+    setMicCheckError(null);
+    if (!cameraOnlyRef.current && !sourceMatchesTab(pendingSelection, sourceTabRef.current)) {
+      setError(t("home.errors.chooseSource"));
+      return;
+    }
+    const [freshDevices, freshPermissions] = await Promise.all([
+      listAudioInputDevices().catch(() => audioDevices),
+      checkDesktopPermissions().catch(() => null),
+    ]);
+    setAudioDevices(freshDevices);
+    const nextMicPermission = freshPermissions?.microphone ?? micPermission;
+    if (freshPermissions) setMicPermission(freshPermissions.microphone);
+
+    const decision = decidePreStartMic({
+      options: audioOptions,
+      devices: freshDevices,
+      micPermission: nextMicPermission,
+      rememberedSignature: rememberedNoMicSignatureRef.current,
+    });
+    if (decision.kind === "prompt") {
+      rememberedNoMicSignatureRef.current = null;
+      setMicPrompt(decision);
+      return;
+    }
+    await startTakeWithAudio(decision.audioOptions);
+  };
+
+  const handleStartWithoutMic = async () => {
+    if (!micPrompt) return;
+    rememberedNoMicSignatureRef.current = micPrompt.signature;
+    setMicPrompt(null);
+    await startTakeWithAudio({ ...audioOptions, includeMic: false, micDeviceId: null });
+  };
+
   const handleCancel = async () => {
     setError(null);
     try {
@@ -2618,9 +2701,9 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
   const uploadPercent = Math.round(uploadRatio * 100);
   const uploadStatusText = (() => {
     if (!upload) return t("home.upload.preparing");
-    const uploaded = formatBytes(upload.bytes_uploaded);
+    const uploaded = formatRecordingBytes(upload.bytes_uploaded);
     if (uploadTotalBytes > 0) {
-      return t("home.upload.progress", { uploaded, total: formatBytes(uploadTotalBytes) });
+      return t("home.upload.progress", { uploaded, total: formatRecordingBytes(uploadTotalBytes) });
     }
     return uploaded;
   })();
@@ -2794,9 +2877,8 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
   );
 
 
-  // What Settings shows, for the popover's sheet and the full Settings
-  // window alike: `useSettingsWindowHost` sends it to the window and runs
-  // the window's changes through these same handlers.
+  // What the Settings window shows: `useSettingsWindowHost` sends it to the
+  // window and runs the window's changes through these same handlers.
   const settingsSheetProps: SettingsHostProps | null = appSettings
     ? {
         user: user,
@@ -2885,7 +2967,7 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
       }
     : null;
   // A recording setting changed in the Settings window is saved straight
-  // away. The popover's sheet saves these when the picker closes or a
+  // away. The popover saves its own changes when the picker closes or a
   // recording starts, and neither happens when the window is used with the
   // popover hidden (opened from the tray), so quitting would lose them.
   // Saved from an effect, after the render that holds the new value.
@@ -2898,25 +2980,21 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
     void persistRecordingSettingsRef.current().catch(() => {});
   }, [windowSettingsSaves, recordingSettingsLoaded]);
   useSettingsWindowHost(settingsSheetProps, {
-    // As opening the sheet does: the AREC viewer can change these meanwhile.
+    // The AREC viewer can change these while the window is closed.
     onHello: () => {
       getAppSettings().then(setAppSettings).catch(() => {});
     },
     onRecordingSettingChanged: () => setWindowSettingsSaves((n) => n + 1),
     onClose: () => setWindowSettingsSaves((n) => n + 1),
   });
-  const openSettingsWindow = (tab: SettingsTab) => {
-    setSettingsOpen(false);
-    void showSettingsWindow(tab).catch((err) => setError(String(err)));
-  };
-  // ⌘, (Ctrl+, on Windows), the usual Settings shortcut, opens the full
+  // ⌘, (Ctrl+, on Windows), the usual Settings shortcut, opens the
   // Settings window from the popover. Rust refuses it during a recording.
-  const settingsShortcutRef = useRef(() => openSettingsWindow(settingsTab));
-  settingsShortcutRef.current = () => openSettingsWindow(settingsTab);
+  const settingsShortcutRef = useRef(() => openSettings());
+  settingsShortcutRef.current = () => openSettings();
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "," || event.altKey || event.shiftKey) return;
-      if (isWindows ? !event.ctrlKey || event.metaKey : !event.metaKey || event.ctrlKey) return;
+      if (usesCtrlShortcuts ? !event.ctrlKey || event.metaKey : !event.metaKey || event.ctrlKey) return;
       event.preventDefault();
       settingsShortcutRef.current();
     };
@@ -2956,8 +3034,9 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
               [
                 { value: "video", icon: "video", label: t("home.recordVideo") },
                 { value: "screenshot", icon: "photo", label: t("home.takeScreenshot") },
-                // Talk to your agent and its history: macOS, and the
-                // official Windows app (Clipy Local on Windows has no keys).
+                // Talk to your agent and its history: macOS, Linux (X11),
+                // and the official Windows app (Clipy Local on Windows has
+                // no keys).
                 ...(isWindows && LOCAL_EDITION ? [] : [{ value: "transcribe", icon: "mic", label: t("home.transcribe") }]),
               ] as Array<{ value: CaptureMode; icon: "video" | "photo" | "mic"; label: string }>
             ).map((m) => (
@@ -3110,7 +3189,7 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
                         {t("home.recovery.from", { age: formatRecoveryAge(recording.updated_at_ms, t) })}
                       </p>
                       <p className="mt-0.5 text-xs text-ink-secondary">
-                        {t("home.recovery.sizeExpiry", { size: formatBytes(recording.bytes), expiry: formatRecoveryExpiry(recording.expires_at_ms, t) })}
+                        {t("home.recovery.sizeExpiry", { size: formatRecordingBytes(recording.bytes), expiry: formatRecoveryExpiry(recording.expires_at_ms, t) })}
                       </p>
                     </div>
                     <div className="flex shrink-0 items-center gap-2">
@@ -3161,9 +3240,9 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
         )}
 
         {/* The default transcription model downloading by itself:
-            progress and Cancel, then one "now uses" note. Mac and
-            Windows, official app, idle only. */}
-        {!LOCAL_EDITION && (isMacOS || isWindows) && phase === "idle" && captureSetupComplete && !gated && !startingRecording && activePanel === null && (
+            progress and Cancel, then one "now uses" note. Mac, Windows
+            and Linux, official app, idle only. */}
+        {!LOCAL_EDITION && (isMacOS || isWindows || isLinux) && phase === "idle" && captureSetupComplete && !gated && !startingRecording && activePanel === null && (
           <ModelDownloadNotice onError={setError} onLayoutChange={scheduleFit} />
         )}
 
@@ -3285,7 +3364,7 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
                   </button>
                 ) : (
                   <button type="button" onClick={() => void revealScreenshot(lastShot.path).catch(() => {})} className="font-medium text-sheet-link hover:underline">
-                    {isWindows ? t("home.shot.showInFolder") : t("home.shot.showInFinder")}
+                    {isMacOS ? t("home.shot.showInFinder") : t("home.shot.showInFolder")}
                   </button>
                 )}
               </div>
@@ -3347,6 +3426,21 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
               <p className="px-1 text-[12px] text-ink-secondary">{t("home.noWindows")}</p>
             )}
             {sourcesError && <p className="px-1 text-[12px] text-flash-600">{sourcesError}</p>}
+            {/* macOS 12: ScreenCaptureKit sends no frame there, so say where
+                this Mac records before Start rather than after a stopped take. */}
+            {!macRecordsScreen && sourceChoice !== "camera" && (
+              <div className="flex items-start gap-2 px-1">
+                <Icon name="info" size={14} className="mt-[1px] shrink-0 text-ink-secondary" />
+                <p className="min-w-0 flex-1 text-[12px] leading-snug text-ink-secondary">
+                  {LOCAL_EDITION ? t("home.olderMacos.noteLocal", { app: APP_NAME }) : t("home.olderMacos.note")}
+                </p>
+                {!LOCAL_EDITION && (
+                  <button type="button" onClick={() => void open(CHROME_EXTENSION_PAGE_URL).catch((err) => setError(String(err)))} className="shrink-0 text-[12px] font-medium text-sheet-link hover:underline">
+                    {t("home.olderMacos.getExtension")}
+                  </button>
+                )}
+              </div>
+            )}
 
             {/* Screen access is asked for in a separate window; the source
                 row stays so Camera only remains reachable without it. */}
@@ -3457,13 +3551,16 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
                   {localStageLabel(localJob, t)}
                 </p>
                 {localJob.stage === "ready" && (
-                  <button
-                    type="button"
-                    onClick={() => void showLocalViewer(localJob.id)}
-                    className="shrink-0 text-[12px] font-medium text-sheet-link hover:underline"
-                  >
-                    {t("home.open")}
-                  </button>
+                  <span className="flex shrink-0 flex-wrap items-center justify-end gap-x-2.5 text-[12px]">
+                    <UploadToClipy id={localJob.id} cloud={localJob.cloud} uploading={localJob.uploading} variant="link" />
+                    <button
+                      type="button"
+                      onClick={() => void showLocalViewer(localJob.id)}
+                      className="shrink-0 text-[12px] font-medium text-sheet-link hover:underline"
+                    >
+                      {t("home.open")}
+                    </button>
+                  </span>
                 )}
               </div>
             )}
@@ -3491,7 +3588,7 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
               {formatElapsed(state.elapsed_ms)}
             </p>
             <p className="text-[11px] text-ink-secondary">
-              {t("home.written", { size: formatBytes(state.bytes_written) })}
+              {t("home.written", { size: formatRecordingBytes(state.bytes_written) })}
             </p>
             {state.mic_silence_warning && (
               <p className="w-full rounded-lg border border-flash-500/30 bg-flash-500/10 px-3 py-2 text-left text-[11px] leading-relaxed text-flash-600">
@@ -3591,16 +3688,26 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
         )}
       </div>
 
-      {showUpgrade && !settingsOpen && (
+      {showUpgrade && (
         <UpgradeBanner onUpgrade={() => void handleUpgrade("banner")} />
       )}
+
+      {(LOCAL_EDITION || !user) && phase === "idle" && captureSetupComplete && <LocalPitchBanner onSignIn={LOCAL_EDITION ? undefined : onCloud} />}
 
       {phase === "idle" && captureSetupComplete && !gated && captureMode !== "transcribe" && (
         <nav className="relative z-10 flex flex-shrink-0 items-start justify-around px-1 pb-2 pt-0" aria-label={t("home.strip.label")}>
           <StripButton icon="effects" label={t("home.strip.effects")} active={activePanel === "effects"} marked={false} onClick={() => setActivePanel((p) => (p === "effects" ? null : "effects"))} />
           <StripButton icon="notes" label={t("home.strip.notes")} active={false} marked={Boolean(notes.trim())} onClick={() => void showNotesWindow().catch((err) => setError(String(err)))} />
           {LOCAL_EDITION || recordingMode === "local" ? (
-            <StripButton icon="library" label={t("home.strip.localLibrary")} active={activePanel === "library"} marked={false} onClick={() => setActivePanel((p) => (p === "library" ? null : "library"))} />
+            <StripButton
+              icon="library"
+              label={t("home.strip.localLibrary")}
+              active={activePanel === "library"}
+              marked={false}
+              // The full library window; the compact sheet stays as the
+              // fallback when the window cannot open.
+              onClick={() => void showLocalLibrary().catch(() => setActivePanel((p) => (p === "library" ? null : "library")))}
+            />
           ) : (
             <StripButton icon="library" label={t("home.strip.library")} active={false} marked={false} onClick={() => void handleOpenPreviousRecordings()} />
           )}
@@ -3626,7 +3733,7 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
               />
             </div>
           )}
-          <StripButton icon="more" label={t("home.strip.more")} active={settingsOpen} marked={recoverableRecordings.length > 0} onClick={() => openSettings("enhance")} />
+          <StripButton icon="more" label={t("home.strip.more")} active={false} marked={recoverableRecordings.length > 0} onClick={() => openSettings()} />
         </nav>
       )}
 
@@ -3659,7 +3766,7 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
 
       {!LOCAL_EDITION && state.phase === "idle" &&
         readyUpdateVersion &&
-        !updateRestartDismissed &&
+        updateSnoozedUntil === null &&
         !updatePrompt &&
         !forcedUpdate && (
           // `absolute` inside the popover shell, not `fixed`: the shell is
@@ -3693,7 +3800,14 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
               </button>
               <button
                 type="button"
-                onClick={() => setUpdateRestartDismissed(true)}
+                onClick={() => {
+                  setUpdateSnoozedUntil(Number.POSITIVE_INFINITY);
+                  snoozeUpdatePrompt()
+                    .then((until) => {
+                      if (until !== null) setUpdateSnoozedUntil(until);
+                    })
+                    .catch(() => {});
+                }}
                 className="shrink-0 rounded-lg border border-subtle px-3 py-2 text-[12px] font-medium text-ink-secondary transition-colors hover:text-ink-text focus:outline-none focus:ring-2 focus:ring-white/20"
               >
                 {t("home.later")}
@@ -3793,14 +3907,49 @@ export default function Home({ user, onCloud, initialLocal = false }: Props) {
         </div>
       )}
 
-      {settingsOpen && settingsSheetProps && (
-        <SettingsSheet
-          {...settingsSheetProps}
-          onBack={() => setSettingsOpen(false)}
-          initialTab={settingsTab}
-          onOpenWindow={openSettingsWindow}
-        />
+      {phase === "idle" && micPrompt && (
+        <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
+          <div
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="mic-prompt-title"
+            aria-describedby="mic-prompt-body"
+            className="w-full rounded-2xl border border-subtle bg-surface p-4 shadow-pop animate-pop-in"
+          >
+            <p id="mic-prompt-title" className="text-[15px] font-semibold text-ink-text">
+              {t("home.micPrompt.title")}
+            </p>
+            <p id="mic-prompt-body" className="mt-1.5 text-[12px] leading-snug text-ink-secondary [overflow-wrap:anywhere]">
+              {micPrompt.reason === "deviceUnavailable"
+                ? t("home.micPrompt.reasons.deviceUnavailable", { name: micPrompt.unavailableDeviceId ?? "" })
+                : t(`home.micPrompt.reasons.${micPrompt.reason}`)}
+            </p>
+            <div className="mt-3 flex flex-col gap-2">
+              <PrimaryButton onClick={() => void handleStartWithoutMic()}>
+                {t("home.micPrompt.startWithoutMic")}
+              </PrimaryButton>
+              <button
+                type="button"
+                onClick={() => {
+                  setMicPrompt(null);
+                  setRowMenu("mic");
+                }}
+                className="w-full rounded-xl border border-subtle bg-row px-3 py-2 text-[13px] font-medium text-ink-text transition-colors hover:bg-row-hover"
+              >
+                {t("home.micPrompt.chooseMic")}
+              </button>
+              <button
+                type="button"
+                onClick={() => setMicPrompt(null)}
+                className="w-full rounded-xl px-3 py-1.5 text-[12px] font-medium text-ink-secondary transition-colors hover:text-ink-text"
+              >
+                {t("home.micPrompt.cancel")}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
+
     </main>
   );
 }

@@ -31,7 +31,8 @@ pub use gemini::{GEMINI_BASE_URL, GEMINI_DEFAULT_MODEL};
 pub use http::MAX_RESPONSE_BYTES;
 pub use openai::{
     GROQ_BASE_URL, GROQ_DEFAULT_MODEL, OPENAI_BASE_URL, OPENAI_DEFAULT_MODEL,
-    OPENAI_MAX_UPLOAD_BYTES,
+    OPENAI_MAX_UPLOAD_BYTES, OPENROUTER_BASE_URL, OPENROUTER_DEFAULT_MODEL,
+    OPENROUTER_MAX_UPLOAD_BYTES,
 };
 
 /// Where the transcript comes from: the Rust form of the TS
@@ -70,6 +71,15 @@ pub enum ProviderConfig {
         model: Option<String>,
         base_url: Option<String>,
     },
+    /// Clipy's hosted transcription (Deepgram on Clipy's key), for someone
+    /// signed in to Clipy: `token` is their Clipy token, `base_url` Clipy's
+    /// API base. Clipy picks the model. `keyterms` are the user's
+    /// dictionary words, which Deepgram listens for (at most 50 are sent).
+    Clipy {
+        token: String,
+        base_url: String,
+        keyterms: Vec<String>,
+    },
 }
 
 impl ProviderConfig {
@@ -101,6 +111,7 @@ impl ProviderConfig {
             ProviderConfig::AssemblyAi { .. } => "assemblyai",
             ProviderConfig::ElevenLabs { .. } => "elevenlabs",
             ProviderConfig::Gemini { .. } => "gemini",
+            ProviderConfig::Clipy { .. } => "clipy",
         }
     }
 }
@@ -149,7 +160,13 @@ pub fn transcribe_with_provider(
             base_url,
             api_key,
             model,
-        } => openai::transcribe(&input, base_url, api_key, model, None),
+        } => openai::transcribe(
+            &input,
+            base_url,
+            api_key,
+            model,
+            openai::max_upload_bytes_for(base_url),
+        ),
         ProviderConfig::Deepgram {
             api_key,
             model,
@@ -176,6 +193,11 @@ pub fn transcribe_with_provider(
             model,
             base_url,
         } => gemini::transcribe(&input, api_key, model.as_deref(), base_url.as_deref(), None),
+        ProviderConfig::Clipy {
+            token,
+            base_url,
+            keyterms,
+        } => deepgram::transcribe_clipy(&input, token, base_url, keyterms),
     }
 }
 
@@ -251,6 +273,10 @@ fn ends_run(err: &ProviderError, succeeded: usize) -> bool {
 /// cancelled, on an error that ends the run (see `ends_run`), on any error
 /// that is not a `ProviderError`, and, with the first error, when every piece
 /// that was sent failed.
+///
+/// The language is the one most pieces were heard in, a tie going to the
+/// one heard first, as in TypeScript: Whisper often mishears a short or
+/// quiet piece, and the first piece is no more reliable than the others.
 pub(crate) fn run_in_pieces(
     input: &AudioInput,
     target_sec: f64,
@@ -272,7 +298,8 @@ pub(crate) fn run_in_pieces(
     let plan = plan_chunks(silences, total, &opts);
     let mut pieces = Vec::new();
     let mut gaps = Vec::new();
-    let mut language = None;
+    // Each language heard, with how many pieces, in the order first heard.
+    let mut languages: Vec<(String, usize)> = Vec::new();
     let mut first_failure: Option<ProviderError> = None;
     for p in &plan {
         input.cancel.check()?;
@@ -291,8 +318,11 @@ pub(crate) fn run_in_pieces(
         );
         match run(wav, p.extract_dur_sec) {
             Ok(out) => {
-                if language.is_none() {
-                    language = out.language;
+                if let Some(heard) = out.language {
+                    match languages.iter_mut().find(|(l, _)| *l == heard) {
+                        Some((_, count)) => *count += 1,
+                        None => languages.push((heard, 1)),
+                    }
                 }
                 pieces.push(PieceResult {
                     plan: *p,
@@ -318,7 +348,13 @@ pub(crate) fn run_in_pieces(
             return Err(failure.into());
         }
     }
-    Ok((merge_pieces(&pieces), language, gaps))
+    let mut language: Option<(String, usize)> = None;
+    for (heard, count) in languages {
+        if language.as_ref().is_none_or(|(_, most)| count > *most) {
+            language = Some((heard, count));
+        }
+    }
+    Ok((merge_pieces(&pieces), language.map(|(l, _)| l), gaps))
 }
 
 /// A provider that only returned plain text: one segment over the speech in the piece.
